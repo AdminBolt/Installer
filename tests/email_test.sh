@@ -143,9 +143,9 @@ trial() { # $1 name, $2 address
 eval "orig_$(declare -f run_or_warn)"
 run_or_warn() { echo USED-RUN-OR-WARN; orig_run_or_warn "$@"; }
 ADMIN_EMAIL=$EMAIL
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK"'
+[ "$TRIAL_RESULT" = ok ] && echo ok=1 || echo ok=0'
 }
 for addr in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.com" 'x$(touch${IFS}pwned)@a.b' 'x`touch${IFS}pwned`@a.b' 'a;touch${IFS}pwned@a.b' "x'\$(touch\${IFS}pwned)'\"@a.b" 'a|touch${IFS}pwned&@a.b'; do
     trial trial "$addr"
@@ -153,17 +153,17 @@ for addr in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.com" 'x$(touc
     check "$addr: nothing executed" test ! -e "$D/pwned"
     eq "$addr: exactly two arguments" 2 "$(wc -l <"$D/fake/args" | tr -d " ")"
     check "$addr: not run through run_or_warn (eval)" bash -c '! grep -q USED-RUN-OR-WARN "$1"' _ "$D/out"
-    check "$addr: TRIAL_LICENCE_OK=1, completed" grep -q 'ok=1' "$D/out"
+    check "$addr: TRIAL_RESULT=ok, completed" grep -q 'ok=1' "$D/out"
 done
 trial trial_out 'a@example.com'
 check "same messages as before: step name and completed" bash -c 'grep -q "INFO:.*Request trial licence$" "$1" && grep -q "SUCCESS:.*Request trial licence completed" "$1"' _ "$D/out"
 child trial_refused 'a@example.com' 'set -e
 ADMIN_EMAIL=$EMAIL
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 echo 1 >"$FAKE_DIR/rc"
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK after"'
-eq "refused request: warning, TRIAL_LICENCE_OK=0, the script goes on under set -e" "0 yes yes" \
+[ "$TRIAL_RESULT" = failed ] && echo "ok=0 after" || echo "ok=1 after"'
+eq "refused request: warning, TRIAL_RESULT=failed, the script goes on under set -e" "0 yes yes" \
     "$RC $(grep -q 'WARNING:.*Request trial licence failed (continuing)' "$D/out" && echo yes || echo no) $(grep -q 'ok=0 after' "$D/out" && echo yes || echo no)"
 
 echo

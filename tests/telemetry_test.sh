@@ -576,9 +576,10 @@ eq "agent connection: agent_panel_connect_failed" "agent_panel_connect agent_pan
 child trial '
 report_init
 report_stage_begin configuration
-ADMIN_EMAIL=a@b.cd; TRIAL_LICENCE_OK=0
-run_or_warn "false && TRIAL_LICENCE_OK=1" "Request trial licence"
-if [[ "${TRIAL_LICENCE_OK}" -eq 1 ]]; then report_trial_licence ok; else report_trial_licence failed; fi
+ADMIN_EMAIL=a@b.cd; TRIAL_RESULT=""
+bolt-cli() { echo "Error getting free license key: refused"; return 1; }
+request_trial_licence
+report_trial_licence "$TRIAL_RESULT"
 report_stage_end
 report_readiness_check
 exit 0'
@@ -1415,18 +1416,56 @@ for good in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.ie" 'jan&co@e
     child email_ok 'main "--email=$(cat "'"$T"'/email.arg")" --source=nope'
     eq "valid --email=$good passes the check (stops later, at --source)" "1 no" "$CHILD_RC $(grep -q 'Invalid --email' "$CHILD_DIR/out" && echo yes || echo no)"
 done
+# AB-2785 (QA): the report tells the panel's trial outcomes apart by
+# bolt-cli's line (it exits 0 for all but a failure).
+trial_case() { # $1 label, $2 bolt-cli exit code, $3 bolt-cli output, $4 expected report value, $5 expected end NOTE (grep -E, or "-" for none)
+    printf '%s' "$3" >"$T/trial.out"
+    # A child of its own per case: event reads the last install_finished of the child's spool.
+    new_child "trial_outcome_${1//[^a-z]/_}" '
+report_init
+report_stage_begin configuration
+bolt-cli() { cat "'"$T"'/trial.out"; return '"$2"'; }
+ADMIN_EMAIL=a@example.com
+TRIAL_RESULT=""
+request_trial_licence
+report_trial_licence "$TRIAL_RESULT"
+echo "result=$TRIAL_RESULT"
+report_stage_end
+report_readiness_check
+exit 0'
+    run_child
+    eq "trial outcome $1: report value" "$4" "$(field "$(event install_finished)" .trial_licence)"
+    eq "trial outcome $1: TRIAL_RESULT" "result=$4" "$(grep -o 'result=[a-z]*' "$CHILD_DIR/out")"
+    check "trial outcome $1: bolt-cli's line is shown" grep -qF "$(head -n1 "$T/trial.out")" "$CHILD_DIR/out"
+}
+trial_case "activated" 0 $'Trial license activated for 24 hours.\nCheck your inbox: clicking the confirmation link in the e-mail extends the trial to the full period.' ok
+trial_case "waiting for confirmation" 0 $'Trial created, waiting for e-mail confirmation.\nClick the confirmation link sent to a***@example.com, then activate the trial on the License page.' pending
+trial_case "full licence" 0 'License activated.' full
+trial_case "already licensed" 0 'A license is already configured; skipping trial request.' licensed
+trial_case "refused" 1 'Error getting free license key: refused' failed
+trial_case "older panel, other line" 0 'Done.' ok
+# The end NOTE says what the outcome means.
+for c in 'pending|Trial licence created but not active yet' 'licensed|This server already has a licence, so no trial licence was requested' 'failed|Trial licence not issued' 'ok|-' 'full|-'; do
+    child trial_note "ADMIN_EMAIL=a@example.com; TRIAL_RESULT=${c%%|*}; CRITICAL_FAILED=0; print_trial_note; exit 0"
+    if [[ "${c#*|}" == - ]]; then
+        check "end note for ${c%%|*}: none" bash -c '! grep -q NOTE "$1"' _ "$CHILD_DIR/out"
+    else
+        check "end note for ${c%%|*}" grep -qF "${c#*|}" "$CHILD_DIR/out"
+    fi
+done
+
 # The trial licence request gets the address as one argument, whatever it holds.
 for addr in "o'brien@example.ie" 'jan&co@example.com' 'a`touch${IFS}pwned`b@example.com' 'a$(touch${IFS}pwned)b@example.com' 'a|touch${IFS}pwned@example.com' "x'\$(touch\${IFS}pwned)'@example.com"; do
     printf '%s\n' "$addr" >"$T/email.arg"
     new_child trial_quoted '
 bolt-cli() { printf "%s\n" "$@" >"$FAKE_DIR/trial.args"; }
 ADMIN_EMAIL=$(cat "'"$T"'/email.arg")
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK"
+echo "result=$TRIAL_RESULT"
 exit 0'
     run_child
-    eq "trial request, $addr: one argument, the address as given" "request-trial-license|--email=$addr|ok=1" "$(paste -sd'|' "$CHILD_DIR/fake/trial.args")|$(grep -o 'ok=[01]' "$CHILD_DIR/out")"
+    eq "trial request, $addr: one argument, the address as given" "request-trial-license|--email=$addr|result=ok" "$(paste -sd'|' "$CHILD_DIR/fake/trial.args")|$(grep -o 'result=[a-z]*' "$CHILD_DIR/out")"
     check "trial request, $addr: nothing executed" test ! -e "$CHILD_DIR/pwned"
 done
 
@@ -1577,7 +1616,7 @@ common and (
     and (.exit_code | int(0; 255)) and (.signal | IN("INT","TERM","HUP",""))
     and (.failed_optional_steps | steps) and (.failed_required_steps | steps)
     and (.panel_version | re("^[0-9A-Za-z.+~_-]{0,40}$")) and (.agent_version | re("^[0-9A-Za-z.+~_-]{0,40}$"))
-    and (.trial_licence | IN("ok","failed","skipped","")) and (.duration_s | int(0; 86400))
+    and (.trial_licence | IN("ok","pending","full","licensed","failed","skipped","")) and (.duration_s | int(0; 86400))
   else false end)'
 all_files=$(find "$T" \( -path '*/events/*.json' -o -path '*/fake/req/*' \) -type f)
 total=$(printf '%s\n' "$all_files" | grep -c .)

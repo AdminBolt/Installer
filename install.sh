@@ -815,7 +815,7 @@ _report_finish() {
     local duration=$(($(date +%s) - REPORT_START))
     ((duration >= 0 && duration <= 86400)) || duration=0
     local trial cutover=""
-    trial=$(_report_clean "$REPORT_TRIAL" '^(ok|failed|skipped)$' "")
+    trial=$(_report_clean "$REPORT_TRIAL" '^(ok|pending|full|licensed|failed|skipped)$' "")
     # AB-2447: only a conversion that left steps to the cutover sends the field.
     if [[ -n "$REPORT_CUTOVER_STEPS" ]]; then
         cutover=",\"cutover_steps\":$(_report_json_steps "$REPORT_CUTOVER_STEPS")"
@@ -2532,21 +2532,58 @@ selinux_not_enforcing() {
     return 1
 }
 
-# Sets the caller's TRIAL_LICENCE_OK to 1 when a trial licence was issued.
-# Same output as run_or_warn, but bolt-cli is called directly with the
-# address as one argument: the address never becomes part of a command text
-# and never goes through eval (AB-2211). A refused request only warns.
+# Sets the caller's TRIAL_RESULT to what the panel's trial request did
+# (AB-2785, QA): ok (a trial runs now), pending (a trial waits for the
+# e-mail confirmation and the License page), full (billing issued a full
+# licence), licensed (the server already had one: nothing requested) or
+# failed. bolt-cli exits 0 for all but failed, so its line tells them apart
+# (the panel's bolt:request-trial-license); an exit 0 with none of these
+# lines (an older panel) counts as ok, as before. Same output as
+# run_or_warn, but bolt-cli is called directly with the address as one
+# argument: the address never becomes part of a command text and never goes
+# through eval (AB-2211). A refused request only warns.
 request_trial_licence() {
-    local desc="Request trial licence"
+    local desc="Request trial licence" out rc=0
     print_info "$desc"
     report_step_start ""
-    if bolt-cli request-trial-license "--email=${ADMIN_EMAIL}"; then
-        TRIAL_LICENCE_OK=1
+    out=$(bolt-cli request-trial-license "--email=${ADMIN_EMAIL}" 2>&1) || rc=$?
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    TRIAL_RESULT=$(trial_result_of "$rc" "$out")
+    if [[ "$TRIAL_RESULT" != failed ]]; then
         print_success "$desc completed"; report_step_result "" ok
     else
         echo -e "${YELLOW}WARNING:${NC} $desc failed (continuing)"; report_step_result "" failed
     fi
     echo -e ""
+}
+
+# The end NOTE about the trial licence, by TRIAL_RESULT (AB-2785).
+print_trial_note() {
+    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-}" = pending ]; then
+        echo -e "${YELLOW}NOTE:${NC} Trial licence created but not active yet: click the confirmation link sent to ${ADMIN_EMAIL}, then activate the trial on the panel's License page.\n"
+    elif [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-}" = licensed ]; then
+        echo -e "${YELLOW}NOTE:${NC} This server already has a licence, so no trial licence was requested.\n"
+    fi
+    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-failed}" = failed ]; then
+        # QA finding 2: "the installation itself succeeded" only when it did.
+        if [ "$CRITICAL_FAILED" -eq 1 ]; then
+            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). Activate a licence on the panel's License page.\n"
+        else
+            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). The installation itself succeeded and the panel is usable; activate a licence on its License page.\n"
+        fi
+    fi
+}
+
+# trial_result_of <exit code> <output of bolt-cli request-trial-license>
+trial_result_of() {
+    if [[ "$1" -ne 0 ]]; then echo failed; return; fi
+    case "$2" in
+        *"A license is already configured; skipping trial request."*) echo licensed ;;
+        *"Trial created, waiting for e-mail confirmation."*) echo pending ;;
+        *"Trial license activated for 24 hours."*) echo ok ;;
+        *"License activated."*) echo full ;;
+        *) echo ok ;;
+    esac
 }
 
 # ---------- Stage 2: Prepare → Prerequisite packages → Bolt packages ----------
@@ -3066,11 +3103,11 @@ stage_configuration() {
     check_agent_setup_at_end
     # Trial licence last: nothing in the install depends on it, and the licence server refuses repeats
     # per e-mail and per IP, which must never abort an otherwise complete installation.
-    local TRIAL_LICENCE_OK=0
+    local TRIAL_RESULT=""
     if [[ -n "$ADMIN_EMAIL" ]]; then
         request_trial_licence
         # Its own report field; never part of the install result.
-        if [[ "${TRIAL_LICENCE_OK}" -eq 1 ]]; then report_trial_licence ok; else report_trial_licence failed; fi
+        report_trial_licence "$TRIAL_RESULT"
     else
         report_trial_licence skipped
         print_info "No --email= provided; skipping trial licence request. Activate a licence later on the panel's License page."
@@ -3145,14 +3182,7 @@ stage_configuration() {
         echo -e "${BOLD}${GREEN}|          Installation Completed Successfully             |${NC}"
         echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}\n"
     fi
-    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_LICENCE_OK}" -eq 0 ]; then
-        # QA finding 2: "the installation itself succeeded" only when it did.
-        if [ "$CRITICAL_FAILED" -eq 1 ]; then
-            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). Activate a licence on the panel's License page.\n"
-        else
-            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). The installation itself succeeded and the panel is usable; activate a licence on its License page.\n"
-        fi
-    fi
+    print_trial_note
     print_left_out_components
     [ -n "${SSO_URL:-}" ] && echo -e "${BOLD}${CYAN}--- Access ---${NC}\n${GREEN}Admin Panel:${NC}\n${BOLD}${SSO_URL}${NC}\n"
     # AB-2069: nothing here used to say which login the panel takes, and the
