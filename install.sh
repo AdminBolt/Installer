@@ -841,6 +841,7 @@ report_on_exit() {
     # AB-2339: never leave a new mysqld with root's empty password behind,
     # nor a marker for a server that was never installed.
     mysql_engine_close_open_root 2>&1
+    mysql_engine_leave_first_start 2>&1
     mysql_engine_drop_unused_marker 2>&1
     if ((INSTALL_MARKER_CREATED)); then rm -f "$REPORT_MARKER"; fi
     # A failed install with --force-existing-server: the backup path again,
@@ -3410,6 +3411,12 @@ MYSQL_DATADIR="/var/lib/mysql"
 # server keeps these settings until they are removed).
 MYSQL_FIRST_START_CNF="/etc/my.cnf.d/zz-adminbolt-first-start.cnf"
 MYSQL_FIRST_START_DIR="/run/adminbolt-mysql-first-start"
+# This run wrote the first start's settings and they are still there.
+MYSQL_FIRST_START=0
+# root is not open any more: this run set its password (MYSQL_ROOT_SET), or
+# a kept data directory has its own. Only then may the first start end.
+MYSQL_ROOT_SAFE=0
+MYSQL_ROOT_SET=0
 # mysql-server and the provider of the /etc/my.cnf it requires, by name
 # (AB-2339 QA F1): on CloudLinux 9 the provider dnf picks for 8.4 is
 # cl-MariaDB100-libs, whose files conflict with mysql-common and
@@ -3465,26 +3472,33 @@ install_mysql_engine() {
     fi
     # Before the package: a data directory kept from an earlier install
     # (its root may have a password of its own).
-    if [[ -d "$MYSQL_DATADIR" ]]; then
-        local entry
-        for entry in "$MYSQL_DATADIR"/* "$MYSQL_DATADIR"/.[!.]*; do
-            [[ -e "$entry" && "${entry##*/}" != "lost+found" ]] && { datadir_kept=1; break; }
-        done
-    fi
+    mysql_engine_datadir_used && datadir_kept=1
     # Before the package: a kill right after its install leaves a server
     # that would create root without a password on its first start.
     if ! : >"$MYSQL_ROOT_OPEN_MARKER"; then
         mysql_engine_failed "${MYSQL_ROOT_OPEN_MARKER} could not be written"
     fi
     MYSQL_MARKER_WRITTEN=1
+    # The first start's settings before the package too, so even a start by
+    # a package scriptlet would be a private one.
+    sock="${MYSQL_FIRST_START_DIR}/mysql.sock"
+    if ! { mkdir -p "${MYSQL_FIRST_START_CNF%/*}" &&
+        printf '# AdminBolt installer (AB-2339): the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nloose-mysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
+        mysql_engine_failed "the settings of the first start could not be written (${MYSQL_FIRST_START_CNF})"
+    fi
+    MYSQL_FIRST_START=1
     if ! dnf -y install "${MYSQL_ENGINE_PACKAGES[@]}"; then
         mysql_engine_failed "mysql-server could not be installed"
     fi
     MYSQL_ROOT_OPEN=1
-    sock="${MYSQL_FIRST_START_DIR}/mysql.sock"
-    if ! { rm -rf "$MYSQL_FIRST_START_DIR" && mkdir -m 0700 "$MYSQL_FIRST_START_DIR" && chown mysql:mysql "$MYSQL_FIRST_START_DIR" &&
-        printf '# AdminBolt installer (AB-2339): the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nmysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
-        mysql_engine_failed "the settings of the first start could not be written (${MYSQL_FIRST_START_CNF})"
+    # A mysqld its package started itself did not go through the private
+    # first start: it is stopped and disabled like an open one.
+    if systemctl is-active --quiet mysqld; then
+        mysql_engine_failed "mysqld was started by its package before the installer started it"
+    fi
+    # The socket's directory: the mysql user exists only once the package is in.
+    if ! { rm -rf "$MYSQL_FIRST_START_DIR" && mkdir -m 0700 "$MYSQL_FIRST_START_DIR" && chown mysql:mysql "$MYSQL_FIRST_START_DIR"; }; then
+        mysql_engine_failed "the directory of the first start's socket could not be made (${MYSQL_FIRST_START_DIR})"
     fi
     if ! systemctl start mysqld; then
         mysql_engine_failed "mysqld could not be started"
@@ -3528,23 +3542,25 @@ install_mysql_engine() {
         # but root could reach the first start, so it is no kept password
         # and mysqld is stopped. Any other error (mysqld gone) stops it too.
         if ((datadir_kept)) && MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
+            # Not open: mysqld goes on with its own settings, as before the
+            # private first start (gate H2), and is not enabled.
             MYSQL_ROOT_OPEN=0
+            MYSQL_ROOT_SAFE=1
             rm -f "$MYSQL_ROOT_OPEN_MARKER"
-            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?)"
+            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?); mysqld runs with its own settings and is not enabled"
         fi
         mysql_engine_failed "root's password could not be set"
     fi
+    MYSQL_ROOT_SET=1
+    MYSQL_ROOT_SAFE=1
     MYSQL_ROOT_OPEN=0
     rm -f "$MYSQL_ROOT_OPEN_MARKER"
-    MYSQL_LOGIN_TMP=""
-    if ! mv -f "$login" "$ROOT_MY_CNF"; then
-        mysql_engine_failed "root's new login could not be moved to ${ROOT_MY_CNF}; it is in ${login}"
+    # root has its password: its login into place, the server enabled and
+    # started with its own settings (gate M1: also on every way out from
+    # here, through mysql_engine_failed and the EXIT trap).
+    if ! mysql_engine_leave_first_start; then
+        mysql_engine_failed "mysqld did not go on with its own settings after the first start"
     fi
-    # root has its password: the server goes on with its own settings.
-    if ! rm -f "$MYSQL_FIRST_START_CNF" || ! systemctl restart mysqld; then
-        mysql_engine_failed "mysqld did not start again with its own settings after the first start (${MYSQL_FIRST_START_CNF})"
-    fi
-    rm -rf "$MYSQL_FIRST_START_DIR"
     sock=$(mysql_engine_socket)
     waited=0
     until MYSQL_TEST_LOGIN_FILE=/dev/null mysqladmin --no-defaults --socket="$sock" -uroot --connect-timeout=5 ping >/dev/null 2>&1; do
@@ -3552,10 +3568,6 @@ install_mysql_engine() {
         sleep 1
         waited=$((waited + 1))
     done
-    if ! systemctl enable mysqld; then
-        mysql_engine_failed "mysqld could not be enabled (systemctl enable mysqld)"
-    fi
-    chmod 600 "$ROOT_MY_CNF" 2>/dev/null || true
     running=$(MYSQL_TEST_LOGIN_FILE=/dev/null mysql --defaults-file="$ROOT_MY_CNF" --socket="$sock" --connect-timeout=10 -NBe 'SELECT VERSION();' 2>/dev/null) || running=""
     if [[ "$running" != "${version}."* ]]; then
         mysql_engine_failed "the server reports version '${running:-none}', not MySQL ${version}"
@@ -3569,6 +3581,7 @@ install_mysql_engine() {
 mysql_engine_failed() {
     print_error "MySQL ${DATABASE_ENGINE#mysql} was not installed: $1."
     mysql_engine_close_open_root
+    mysql_engine_leave_first_start
     mysql_engine_drop_unused_marker
     report_fail mariadb package_install_failed
     exit 1
@@ -3585,6 +3598,48 @@ mysql_engine_drop_unused_marker() {
     rpm -q mysql-server >/dev/null 2>&1 && return 0
     rm -f "$MYSQL_ROOT_OPEN_MARKER"
     MYSQL_MARKER_WRITTEN=0
+    # Nor the first start's settings, written before the package.
+    if ((MYSQL_FIRST_START)); then
+        rm -f "$MYSQL_FIRST_START_CNF"
+        rm -rf "$MYSQL_FIRST_START_DIR"
+        MYSQL_FIRST_START=0
+    fi
+}
+
+# Ends the private first start once root is not open any more (this run set
+# its password, or a kept data directory has its own): root's new login goes
+# into place first, as it is the only copy of the password, the first start's
+# settings go, mysqld is enabled when this run set the password, and it
+# restarts with its own settings. Called on the way to success and on every
+# way out while the settings are there (gate M1); never while root is open.
+mysql_engine_leave_first_start() {
+    local rc=0
+    ((MYSQL_ROOT_SAFE)) || return 0
+    if ((MYSQL_ROOT_SET)) && [[ -n "$MYSQL_LOGIN_TMP" ]]; then
+        if mv -f "$MYSQL_LOGIN_TMP" "$ROOT_MY_CNF"; then
+            MYSQL_LOGIN_TMP=""
+            chmod 600 "$ROOT_MY_CNF" 2>/dev/null || true
+        else
+            print_error "root's new login could not be moved to ${ROOT_MY_CNF}; it is in ${MYSQL_LOGIN_TMP}"
+            rc=1
+        fi
+    fi
+    ((MYSQL_FIRST_START)) || return "$rc"
+    if ! rm -f "$MYSQL_FIRST_START_CNF"; then
+        print_error "the first start's settings could not be removed: rm -f ${MYSQL_FIRST_START_CNF}, then systemctl enable mysqld and systemctl restart mysqld"
+        return 1
+    fi
+    rm -rf "$MYSQL_FIRST_START_DIR"
+    MYSQL_FIRST_START=0
+    if ((MYSQL_ROOT_SET)) && ! systemctl enable mysqld >/dev/null 2>&1; then
+        print_error "mysqld could not be enabled: run systemctl enable mysqld"
+        rc=1
+    fi
+    if ! systemctl restart mysqld >/dev/null 2>&1; then
+        print_error "mysqld did not start again with its own settings: see systemctl status mysqld"
+        rc=1
+    fi
+    return "$rc"
 }
 
 # Stops and disables mysqld while root still has no password (MYSQL_ROOT_OPEN).
@@ -3605,8 +3660,21 @@ mysql_engine_close_open_root() {
 # when it names none.
 mysql_engine_socket() {
     local s
-    s=$(my_print_defaults mysqld 2>/dev/null | sed -n 's/^--socket=//p' | tail -n 1)
+    local defaults=()
+    # The server's own files only, not root's ~/.my.cnf (gate L5).
+    [[ -f /etc/my.cnf ]] && defaults=(--defaults-file=/etc/my.cnf)
+    s=$(my_print_defaults "${defaults[@]}" mysqld 2>/dev/null | sed -n 's/^--socket=//p' | tail -n 1)
     echo "${s:-/var/lib/mysql/mysql.sock}"
+}
+
+# Whether MYSQL_DATADIR holds anything but lost+found (a file system of its own).
+mysql_engine_datadir_used() {
+    local entry
+    [[ -d "$MYSQL_DATADIR" ]] || return 1
+    for entry in "$MYSQL_DATADIR"/* "$MYSQL_DATADIR"/.[!.]*; do
+        [[ -e "$entry" && "${entry##*/}" != "lost+found" ]] && return 0
+    done
+    return 1
 }
 
 mysql_engine_remove_advice() {
@@ -3658,7 +3726,9 @@ database_skip_decide() {
     # AB-2339: a MySQL server an earlier --database run started and left
     # with root's empty password is never kept or finished over.
     if [[ -e "$MYSQL_ROOT_OPEN_MARKER" ]]; then
-        if database_server_found >/dev/null; then
+        # Also while the data directory stays (gate L3): its root has no
+        # password, and any MySQL server installed over it starts that way.
+        if database_server_found >/dev/null || mysql_engine_datadir_used; then
             print_error "An earlier run of this installer started a MySQL server here and stopped before root had a password (${MYSQL_ROOT_OPEN_MARKER}). $(mysql_engine_remove_advice)"
             report_fail check_existing_server existing_server
             exit 1

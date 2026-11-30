@@ -99,9 +99,17 @@ if [[ "$1" == refresh-database-server && -s "$FAKE_DIR/refresh_fails" ]]; then
 fi
 exit 0
 EOF
+# is-active --quiet <unit> answers whether this fake started it (start,
+# restart) and did not stop it since; started_by_package present = the
+# package's scriptlet started mysqld.
 cat >"$T/bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_DIR/systemctl.log"
+case "$*" in
+    "is-active --quiet "*) [[ -e "$FAKE_DIR/running-${3}" || -e "$FAKE_DIR/started_by_package" ]]; exit ;;
+    "start "*|"restart "*) touch "$FAKE_DIR/running-${2}" ;;
+    "stop "*|"disable --now "*) rm -f "$FAKE_DIR/running-${*: -1}" ;;
+esac
 if [[ "$1" == is-active ]]; then
     shift
     for u in "$@"; do
@@ -429,6 +437,8 @@ echo DONE"
 run
 hasnt "cut off while waiting: did not finish" "DONE" "$(out)"
 stopped && ok "cut off while waiting: the EXIT trap stops mysqld" || nok "cut off while waiting: the EXIT trap stops mysqld" "$(cat "$D/fake/systemctl.log" 2>/dev/null)"
+[[ -e "$D/first-start.cnf" ]] && ok "cut off while waiting: root still open, the first start's settings stay" || nok "cut off while waiting: root still open, the first start's settings stay"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && nok "cut off while waiting: mysqld is not started again for every user" || ok "cut off while waiting: mysqld is not started again for every user"
 
 mysql_install mysql8.0 8.0.46
 has "8.0: the mysql module is reset" "-y -q module reset mysql" "$(cat "$D/fake/dnf.log")"
@@ -440,7 +450,7 @@ has "8.0: the mysql module is reset" "-y -q module reset mysql" "$(cat "$D/fake/
 # After the password the settings go and mysqld restarts with its own.
 child mysqlfirst "$STUBS
 DATABASE_ENGINE=mysql8.4
-systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == start ]] && cp \"\$MYSQL_FIRST_START_CNF\" \"\$FAKE_DIR/cnf-at-start\" 2>/dev/null; [[ \"\$1\" == restart ]] && { [[ -e \"\$MYSQL_FIRST_START_CNF\" ]] && echo still >\"\$FAKE_DIR/cnf-at-restart\"; }; return 0; }
+systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == is-active ]] && return 3; [[ \"\$1\" == start ]] && cp \"\$MYSQL_FIRST_START_CNF\" \"\$FAKE_DIR/cnf-at-start\" 2>/dev/null; [[ \"\$1\" == restart ]] && { [[ -e \"\$MYSQL_FIRST_START_CNF\" ]] && echo still >\"\$FAKE_DIR/cnf-at-restart\"; }; return 0; }
 install_mysql_engine
 echo DONE"
 echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping"
@@ -448,14 +458,16 @@ run
 has "first start: the install finishes" "DONE" "$(out)"
 cnf=$(cat "$D/fake/cnf-at-start" 2>/dev/null)
 has "first start: no network connection" "skip-networking" "$cnf"
-has "first start: no X protocol" "mysqlx=OFF" "$cnf"
+has "first start: no X protocol, also on a build without the X plugin" "loose-mysqlx=OFF" "$cnf"
 has "first start: its socket is in the private directory" "socket=$D/first-start/mysql.sock" "$cnf"
 has "first start: the directory belongs to the mysql user" "chown mysql:mysql $D/first-start" "$(cat "$D/fake/chown.log" 2>/dev/null)"
 has "first start: root's password is set over that socket" "ARGS: --no-defaults --socket=$D/first-start/mysql.sock -uroot --connect-timeout=10 -NB" "$(cat "$D/fake/mysql.log")"
 [[ ! -e "$D/fake/cnf-at-restart" ]] && ok "first start: its settings are gone before the restart" || nok "first start: its settings are gone before the restart"
 grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "first start: mysqld restarts with its own settings" || nok "first start: mysqld restarts with its own settings"
 [[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "first start: nothing of it is left" || nok "first start: nothing of it is left"
-[[ "$(grep -n '^restart mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" -lt "$(grep -n '^enable mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" ]] && ok "first start: enabled after the restart" || nok "first start: enabled after the restart"
+# Gate M1: enabled before the restart, so a restart that fails or a cut
+# after it does not leave the server with root's password disabled.
+[[ "$(grep -n '^enable mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" -lt "$(grep -n '^restart mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" ]] && ok "first start: enabled before the restart" || nok "first start: enabled before the restart"
 
 # A cut in the window keeps the first start's settings: the server stays
 # reachable by root alone, and the advice says to remove them.
@@ -466,14 +478,16 @@ has "ALTER USER fails: the advice names the first start's settings" "rm -f $D/fi
 
 child mysqlrestart "$STUBS
 DATABASE_ENGINE=mysql8.0
-systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == restart ]] && return 1; return 0; }
+systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == is-active ]] && return 3; [[ \"\$1\" == restart ]] && return 1; return 0; }
 install_mysql_engine
 echo DONE"
 echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
 run
 eq "mysqld does not start again after the first start: the install stops" "1" "$RC"
-has "mysqld does not start again after the first start: says so" "mysqld did not start again with its own settings after the first start" "$(out)"
-grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "mysqld does not start again: not enabled" || ok "mysqld does not start again: not enabled"
+has "mysqld does not start again after the first start: says so" "mysqld did not start again with its own settings" "$(out)"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && ok "mysqld does not start again: root has its password and it is enabled" || nok "mysqld does not start again: root has its password and it is enabled"
+[[ ! -e "$D/first-start.cnf" ]] && ok "mysqld does not start again: the first start's settings are gone" || nok "mysqld does not start again: the first start's settings are gone"
+grep -q 'password="' "$D/my.cnf" 2>/dev/null && ok "mysqld does not start again: root's login is in my.cnf" || nok "mysqld does not start again: root's login is in my.cnf"
 
 # root of a new data directory with a password (ERROR 1045): nobody but root
 # could reach the first start, so it is no kept data directory; mysqld stops.
@@ -495,6 +509,57 @@ echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/root_has_password"
 mkdir -p "$D/datadir/lost+found"
 run
 hasnt "a data directory with lost+found only is a new one" "kept from an earlier install" "$(out)"
+
+# Gate H2: a kept data directory whose root has a password goes on with its
+# own settings, as before the private first start; nothing of it is left.
+at mysqlkept
+[[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "kept data directory: nothing of the first start is left" || nok "kept data directory: nothing of the first start is left"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "kept data directory: mysqld restarts with its own settings" || nok "kept data directory: mysqld restarts with its own settings"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "kept data directory: not enabled" || ok "kept data directory: not enabled"
+
+# Gate M1: a cut after root has its password and before the end of the first
+# start goes through the EXIT trap, which ends it: the login in place, the
+# settings gone, mysqld enabled and started with its own settings.
+child mysqlcutset "$STUBS
+trap report_on_exit EXIT
+REPORT_MODE=off
+DATABASE_ENGINE=mysql8.0
+rm() { [[ \" \$* \" == *root-open-marker* ]] && kill -TERM \$\$; command rm \"\$@\"; }
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
+run
+hasnt "cut after the password: did not finish" "DONE" "$(out)"
+grep -q 'password="[0-9a-f]\{48\}"' "$D/my.cnf" 2>/dev/null && ok "cut after the password: root's login is in my.cnf" || nok "cut after the password: root's login is in my.cnf" "$(ls "$D")"
+ls "$D"/my.cnf.new.* >/dev/null 2>&1 && nok "cut after the password: no new login file is left" || ok "cut after the password: no new login file is left"
+[[ ! -e "$D/first-start.cnf" ]] && ok "cut after the password: the first start's settings are gone" || nok "cut after the password: the first start's settings are gone"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && ok "cut after the password: mysqld is enabled" || nok "cut after the password: mysqld is enabled"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "cut after the password: mysqld restarts with its own settings" || nok "cut after the password: mysqld restarts with its own settings"
+stopped && nok "cut after the password: mysqld is not stopped" || ok "cut after the password: mysqld is not stopped"
+
+# Gate L4: a mysqld its package started is no private first start.
+child mysqlpkgstart "$STUBS
+DATABASE_ENGINE=mysql8.4
+install_mysql_engine
+echo DONE"
+echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/started_by_package"
+run
+eq "started by its package: the install stops" "1" "$RC"
+has "started by its package: says so" "mysqld was started by its package before the installer started it" "$(out)"
+stopped && ok "started by its package: mysqld is stopped and disabled" || nok "started by its package: mysqld is stopped and disabled"
+altered && nok "started by its package: no password is set over it" || ok "started by its package: no password is set over it"
+[[ -e "$D/root-open-marker" ]] && ok "started by its package: the marker stays" || nok "started by its package: the marker stays"
+at mysqlpkg
+[[ ! -e "$D/first-start.cnf" ]] && ok "package install fails, no package: the first start's settings are gone too" || nok "package install fails, no package: the first start's settings are gone too"
+
+# Gate L3: the marker keeps refusing while the data directory stays.
+child decidedir "report_fail() { echo \"FAIL \$*\"; }
+database_skip_decide
+echo \"DECIDED skip=\$SKIP_DATABASE\""
+touch "$D/root-open-marker"; : >"$D/fake/rpm"; mkdir -p "$D/datadir/mysql"
+run
+eq "marker and a data directory left: the next run is refused" "1" "$RC"
+[[ -e "$D/root-open-marker" ]] && ok "marker and a data directory left: the marker stays" || nok "marker and a data directory left: the marker stays"
 
 # ---------------------------------------------------------------------------
 echo "# Stage 1: dnf's test of the MySQL install (QA F1)"
