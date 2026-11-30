@@ -3399,8 +3399,17 @@ MYSQL_ROOT_OPEN_MARKER="/root/.adminbolt-mysql-root-without-password"
 MYSQL_MARKER_WRITTEN=0
 MYSQL_LOGIN_TMP=""
 # The packages' data directory. An install that finds it with files in it
-# runs on a data directory kept from an earlier install.
+# (lost+found of a file system of its own aside) runs on a data directory
+# kept from an earlier install.
 MYSQL_DATADIR="/var/lib/mysql"
+# The first start of a new server (AB-2339 code review round 5): root has
+# no password until the installer sets it, so mysqld then takes no network
+# connection and no X protocol, and its only socket is in a 0700 directory
+# of the mysql user, which root alone can reach. No local user can sign in
+# as root in that window, also when the installer is killed in it (the
+# server keeps these settings until they are removed).
+MYSQL_FIRST_START_CNF="/etc/my.cnf.d/zz-adminbolt-first-start.cnf"
+MYSQL_FIRST_START_DIR="/run/adminbolt-mysql-first-start"
 # mysql-server and the provider of the /etc/my.cnf it requires, by name
 # (AB-2339 QA F1): on CloudLinux 9 the provider dnf picks for 8.4 is
 # cl-MariaDB100-libs, whose files conflict with mysql-common and
@@ -3446,7 +3455,7 @@ mysql_engine_refused() {
 }
 
 install_mysql_engine() {
-    local version="${DATABASE_ENGINE#mysql}" password waited=0 running login sock datadir_kept=0 extra
+    local version="${DATABASE_ENGINE#mysql}" password waited=0 running login sock datadir_kept=0
     # Reported under the database server's step id (mariadb): the install
     # report knows a fixed set of steps (AB-2067).
     report_step_start mariadb
@@ -3456,8 +3465,11 @@ install_mysql_engine() {
     fi
     # Before the package: a data directory kept from an earlier install
     # (its root may have a password of its own).
-    if [[ -d "$MYSQL_DATADIR" && -n "$(ls -A "$MYSQL_DATADIR" 2>/dev/null)" ]]; then
-        datadir_kept=1
+    if [[ -d "$MYSQL_DATADIR" ]]; then
+        local entry
+        for entry in "$MYSQL_DATADIR"/* "$MYSQL_DATADIR"/.[!.]*; do
+            [[ -e "$entry" && "${entry##*/}" != "lost+found" ]] && { datadir_kept=1; break; }
+        done
     fi
     # Before the package: a kill right after its install leaves a server
     # that would create root without a password on its first start.
@@ -3469,6 +3481,11 @@ install_mysql_engine() {
         mysql_engine_failed "mysql-server could not be installed"
     fi
     MYSQL_ROOT_OPEN=1
+    sock="${MYSQL_FIRST_START_DIR}/mysql.sock"
+    if ! { rm -rf "$MYSQL_FIRST_START_DIR" && mkdir -m 0700 "$MYSQL_FIRST_START_DIR" && chown mysql:mysql "$MYSQL_FIRST_START_DIR" &&
+        printf '# AdminBolt installer (AB-2339): the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nmysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
+        mysql_engine_failed "the settings of the first start could not be written (${MYSQL_FIRST_START_CNF})"
+    fi
     if ! systemctl start mysqld; then
         mysql_engine_failed "mysqld could not be started"
     fi
@@ -3476,8 +3493,7 @@ install_mysql_engine() {
     # ROOT_MY_CNF by an earlier setup is not the new server's, and with it
     # the client is refused (mysqladmin ping still exits 0 then). MySQL's
     # clients still read ~/.mylogin.cnf under --no-defaults, so it is pointed
-    # at /dev/null; the socket comes from the server's own configuration.
-    sock=$(mysql_engine_socket)
+    # at /dev/null; the socket is the first start's own.
     until MYSQL_TEST_LOGIN_FILE=/dev/null mysqladmin --no-defaults --socket="$sock" -uroot --connect-timeout=5 ping >/dev/null 2>&1; do
         ((waited >= MYSQL_READY_WAIT_SECONDS)) && mysql_engine_failed "mysqld did not answer within ${MYSQL_READY_WAIT_SECONDS} seconds"
         sleep 1
@@ -3508,32 +3524,15 @@ install_mysql_engine() {
         # A data directory kept from an earlier install where root already
         # has a password (Access denied, ERROR 1045): root is not open, so
         # mysqld is not stopped. Only for a data directory that was there
-        # before the package (Stachu's round 5 note): on a new one, root had
-        # no password until a moment ago, so a password now is someone
-        # else's, set while it was open, and mysqld is stopped. Any other
-        # error (mysqld gone) stops it too.
-        if MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
-            if ((datadir_kept)); then
-                MYSQL_ROOT_OPEN=0
-                rm -f "$MYSQL_ROOT_OPEN_MARKER"
-                mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?)"
-            fi
-            mysql_engine_failed "root's password could not be set: root of the new data directory got a password from someone else while it had none"
+        # before the package (Stachu's round 5 note); on a new one nobody
+        # but root could reach the first start, so it is no kept password
+        # and mysqld is stopped. Any other error (mysqld gone) stops it too.
+        if ((datadir_kept)) && MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
+            MYSQL_ROOT_OPEN=0
+            rm -f "$MYSQL_ROOT_OPEN_MARKER"
+            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?)"
         fi
         mysql_engine_failed "root's password could not be set"
-    fi
-    # Accounts made while root had no password (Stachu's round 5 note): a
-    # new data directory has root@localhost and MySQL's own mysql.* accounts
-    # only. Any other one came from someone who signed in as root in that
-    # window, so the server is stopped and refused like an open one.
-    if ((!datadir_kept)); then
-        if ! extra=$(MYSQL_TEST_LOGIN_FILE=/dev/null mysql --defaults-file="$login" --socket="$sock" --connect-timeout=10 -NBe \
-            "SELECT CONCAT(user,'@',host) FROM mysql.user WHERE NOT (user='root' AND host='localhost') AND user NOT IN ('mysql.sys','mysql.session','mysql.infoschema');" 2>/dev/null); then
-            mysql_engine_failed "the accounts of the new server could not be listed"
-        fi
-        if [[ -n "$extra" ]]; then
-            mysql_engine_failed "accounts were added while root had no password: $(printf '%s' "$extra" | tr '\n' ' ' | sed 's/ $//')"
-        fi
     fi
     MYSQL_ROOT_OPEN=0
     rm -f "$MYSQL_ROOT_OPEN_MARKER"
@@ -3541,6 +3540,18 @@ install_mysql_engine() {
     if ! mv -f "$login" "$ROOT_MY_CNF"; then
         mysql_engine_failed "root's new login could not be moved to ${ROOT_MY_CNF}; it is in ${login}"
     fi
+    # root has its password: the server goes on with its own settings.
+    if ! rm -f "$MYSQL_FIRST_START_CNF" || ! systemctl restart mysqld; then
+        mysql_engine_failed "mysqld did not start again with its own settings after the first start (${MYSQL_FIRST_START_CNF})"
+    fi
+    rm -rf "$MYSQL_FIRST_START_DIR"
+    sock=$(mysql_engine_socket)
+    waited=0
+    until MYSQL_TEST_LOGIN_FILE=/dev/null mysqladmin --no-defaults --socket="$sock" -uroot --connect-timeout=5 ping >/dev/null 2>&1; do
+        ((waited >= MYSQL_READY_WAIT_SECONDS)) && mysql_engine_failed "mysqld did not answer within ${MYSQL_READY_WAIT_SECONDS} seconds after the first start"
+        sleep 1
+        waited=$((waited + 1))
+    done
     if ! systemctl enable mysqld; then
         mysql_engine_failed "mysqld could not be enabled (systemctl enable mysqld)"
     fi
@@ -3599,7 +3610,7 @@ mysql_engine_socket() {
 }
 
 mysql_engine_remove_advice() {
-    echo "The installer refuses this server until it is removed: dnf -y remove mysql-server, and move /var/lib/mysql away (this install put no data in it)."
+    echo "The installer refuses this server until it is removed: dnf -y remove mysql-server, move /var/lib/mysql away (this install put no data in it), and rm -f ${MYSQL_FIRST_START_CNF}."
 }
 
 # Prints why the box counts as having a database server; fails when it has

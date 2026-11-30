@@ -140,11 +140,6 @@ if [[ -e "$FAKE_DIR/root_has_password" && "$1" == --no-defaults ]]; then
 fi
 case "$* $stdin" in
     *"SELECT VERSION()"*) cat "$FAKE_DIR/version" 2>/dev/null; exit 0 ;;
-    *"SELECT CONCAT(user,'@',host) FROM mysql.user"*)
-        echo "$*" >>"$FAKE_DIR/accounts.log"
-        [[ -e "$FAKE_DIR/accounts_fail" ]] && { echo "ERROR 1142 (42000): SELECT command denied" >&2; exit 1; }
-        [[ -e "$FAKE_DIR/extra_account" ]] && echo "evil@%"
-        exit 0 ;;
     *"ALTER USER"*) [[ -e "$FAKE_DIR/alter_fails" ]] && exit 1; exit 0 ;;
 esac
 exit 0
@@ -171,6 +166,9 @@ OS_RELEASE_FILE="$D/os-release"
 ROOT_MY_CNF="$D/my.cnf"
 MYSQL_ROOT_OPEN_MARKER="$D/root-open-marker"
 MYSQL_DATADIR="$D/datadir"
+MYSQL_FIRST_START_CNF="$D/first-start.cnf"
+MYSQL_FIRST_START_DIR="$D/first-start"
+chown() { echo "chown \$*" >>"$D/fake/chown.log"; }
 AGENT_CONF="$D/agent.conf"
 $2
 EOF
@@ -231,7 +229,6 @@ has "8.4: finished" "DONE skip=1 reason=MySQL 8.4 installed by --database=mysql8
 has "8.4: the module stream is enabled" "-y -q module enable mysql:8.4" "$(cat "$D/fake/dnf.log")"
 has "8.4: mysql-server installed" "-y install mysql-server" "$(cat "$D/fake/dnf.log")"
 has "8.4: with the distribution's /etc/my.cnf (QA F1)" "-y install mysql-server mariadb-connector-c-config" "$(cat "$D/fake/dnf.log")"
-has "8.4: a new data directory is checked for accounts" "--defaults-file=" "$(cat "$D/fake/accounts.log" 2>/dev/null)"
 has "8.4: mysqld started" "start mysqld" "$(cat "$D/fake/systemctl.log")"
 has "8.4: mysqld enabled" "enable mysqld" "$(cat "$D/fake/systemctl.log")"
 hasnt "8.4: never enabled with --now (before root's password)" "enable --now mysqld" "$(cat "$D/fake/systemctl.log")"
@@ -287,7 +284,7 @@ run
 eq "stale my.cnf: the install goes on" "0" "$RC"
 has "stale my.cnf: finished" "DONE skip=1" "$(out)"
 altered && ok "stale my.cnf: root gets its password" || nok "stale my.cnf: root gets its password" "$(cat "$D/fake/mysql.log")"
-has "stale my.cnf: the password is set with --no-defaults" "ARGS: --no-defaults --socket=/var/lib/mysql/mysql.sock -uroot --connect-timeout=10 -NB" "$(cat "$D/fake/mysql.log")"
+has "stale my.cnf: the password is set with --no-defaults" "ARGS: --no-defaults --socket=$D/first-start/mysql.sock -uroot --connect-timeout=10 -NB" "$(cat "$D/fake/mysql.log")"
 has "stale my.cnf: the ping skips it" "--no-defaults --socket=/var/lib/mysql/mysql.sock -uroot --connect-timeout=5 ping" "$(cat "$D/fake/mysqladmin.log")"
 eq "stale my.cnf: ~/.mylogin.cnf is not read either" "/dev/null" "$(cat "$D/fake/login-file" 2>/dev/null)"
 pw=$(sed -n 's/^password="\([0-9a-f]*\)"$/\1/p' "$D/my.cnf")
@@ -436,51 +433,68 @@ stopped && ok "cut off while waiting: the EXIT trap stops mysqld" || nok "cut of
 mysql_install mysql8.0 8.0.46
 has "8.0: the mysql module is reset" "-y -q module reset mysql" "$(cat "$D/fake/dnf.log")"
 
-# Code review round 5 (Stachu): root of a new data directory is open for a
-# moment after the start. A password someone set then is not taken for a
-# kept data directory, and an account someone added then stops the server.
+# Code review round 5 (Stachu, pre-push review M1): root of a new data
+# directory has no password until the installer sets it. The first start
+# takes no network connection, no X protocol, and its socket is in a 0700
+# directory of the mysql user: no local user reaches root in that window.
+# After the password the settings go and mysqld restarts with its own.
+child mysqlfirst "$STUBS
+DATABASE_ENGINE=mysql8.4
+systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == start ]] && cp \"\$MYSQL_FIRST_START_CNF\" \"\$FAKE_DIR/cnf-at-start\" 2>/dev/null; [[ \"\$1\" == restart ]] && { [[ -e \"\$MYSQL_FIRST_START_CNF\" ]] && echo still >\"\$FAKE_DIR/cnf-at-restart\"; }; return 0; }
+install_mysql_engine
+echo DONE"
+echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping"
+run
+has "first start: the install finishes" "DONE" "$(out)"
+cnf=$(cat "$D/fake/cnf-at-start" 2>/dev/null)
+has "first start: no network connection" "skip-networking" "$cnf"
+has "first start: no X protocol" "mysqlx=OFF" "$cnf"
+has "first start: its socket is in the private directory" "socket=$D/first-start/mysql.sock" "$cnf"
+has "first start: the directory belongs to the mysql user" "chown mysql:mysql $D/first-start" "$(cat "$D/fake/chown.log" 2>/dev/null)"
+has "first start: root's password is set over that socket" "ARGS: --no-defaults --socket=$D/first-start/mysql.sock -uroot --connect-timeout=10 -NB" "$(cat "$D/fake/mysql.log")"
+[[ ! -e "$D/fake/cnf-at-restart" ]] && ok "first start: its settings are gone before the restart" || nok "first start: its settings are gone before the restart"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "first start: mysqld restarts with its own settings" || nok "first start: mysqld restarts with its own settings"
+[[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "first start: nothing of it is left" || nok "first start: nothing of it is left"
+[[ "$(grep -n '^restart mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" -lt "$(grep -n '^enable mysqld' "$D/fake/systemctl.log" | cut -d: -f1)" ]] && ok "first start: enabled after the restart" || nok "first start: enabled after the restart"
+
+# A cut in the window keeps the first start's settings: the server stays
+# reachable by root alone, and the advice says to remove them.
+at mysqlkill
+[[ -e "$D/first-start.cnf" ]] && ok "killed while waiting: the first start's settings stay" || nok "killed while waiting: the first start's settings stay"
+at mysqlalter
+has "ALTER USER fails: the advice names the first start's settings" "rm -f $D/first-start.cnf" "$(out)"
+
+child mysqlrestart "$STUBS
+DATABASE_ENGINE=mysql8.0
+systemctl() { echo \"\$*\" >>\"\$FAKE_DIR/systemctl.log\"; [[ \"\$1\" == restart ]] && return 1; return 0; }
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
+run
+eq "mysqld does not start again after the first start: the install stops" "1" "$RC"
+has "mysqld does not start again after the first start: says so" "mysqld did not start again with its own settings after the first start" "$(out)"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "mysqld does not start again: not enabled" || ok "mysqld does not start again: not enabled"
+
+# root of a new data directory with a password (ERROR 1045): nobody but root
+# could reach the first start, so it is no kept data directory; mysqld stops.
 child mysqlhostile "$STUBS
 DATABASE_ENGINE=mysql8.0
 install_mysql_engine
 echo DONE"
 echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/root_has_password"
 run
-eq "new data directory, root's password set by someone else: the install stops" "1" "$RC"
-has "new data directory, root's password set by someone else: says so" "got a password from someone else while it had none" "$(out)"
-stopped && ok "new data directory, root's password set by someone else: mysqld is stopped and disabled" || nok "new data directory, root's password set by someone else: mysqld is stopped and disabled"
-[[ -e "$D/root-open-marker" ]] && ok "new data directory, root's password set by someone else: the marker stays" || nok "new data directory, root's password set by someone else: the marker stays"
-
-child mysqlextra "$STUBS
-DATABASE_ENGINE=mysql8.4
-install_mysql_engine
-echo DONE"
-echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/extra_account"
-run
-eq "an account added while root was open: the install stops" "1" "$RC"
-has "an account added while root was open: names it" "accounts were added while root had no password: evil@%" "$(out)"
-stopped && ok "an account added while root was open: mysqld is stopped and disabled" || nok "an account added while root was open: mysqld is stopped and disabled"
-grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "an account added while root was open: mysqld was never enabled" || ok "an account added while root was open: mysqld was never enabled"
-[[ -e "$D/root-open-marker" ]] && ok "an account added while root was open: the marker stays" || nok "an account added while root was open: the marker stays"
-ls "$D"/my.cnf.new.* >/dev/null 2>&1 && nok "an account added while root was open: no new login file is left" || ok "an account added while root was open: no new login file is left"
-
-child mysqlacctfail "$STUBS
+eq "new data directory and ERROR 1045: the install stops" "1" "$RC"
+hasnt "new data directory and ERROR 1045: not taken for a kept data directory" "kept from an earlier install" "$(out)"
+stopped && ok "new data directory and ERROR 1045: mysqld is stopped and disabled" || nok "new data directory and ERROR 1045: mysqld is stopped and disabled"
+[[ -e "$D/root-open-marker" ]] && ok "new data directory and ERROR 1045: the marker stays" || nok "new data directory and ERROR 1045: the marker stays"
+child mysqllost "$STUBS
 DATABASE_ENGINE=mysql8.0
 install_mysql_engine
 echo DONE"
-echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/accounts_fail"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/root_has_password"
+mkdir -p "$D/datadir/lost+found"
 run
-eq "the accounts cannot be listed: the install stops" "1" "$RC"
-stopped && ok "the accounts cannot be listed: mysqld is stopped" || nok "the accounts cannot be listed: mysqld is stopped"
-
-child mysqlkeptacct "$STUBS
-DATABASE_ENGINE=mysql8.0
-install_mysql_engine
-echo \"DONE skip=\$SKIP_DATABASE\""
-echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/extra_account"
-mkdir -p "$D/datadir/mysql"; touch "$D/datadir/ibdata1"
-run
-has "a kept data directory with its own accounts: the install goes on" "DONE skip=1" "$(out)"
-[[ ! -s "$D/fake/accounts.log" ]] && ok "a kept data directory: its accounts are not taken as added" || nok "a kept data directory: its accounts are not taken as added"
+hasnt "a data directory with lost+found only is a new one" "kept from an earlier install" "$(out)"
 
 # ---------------------------------------------------------------------------
 echo "# Stage 1: dnf's test of the MySQL install (QA F1)"
