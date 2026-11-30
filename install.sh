@@ -3604,13 +3604,18 @@ mysql_engine_remove_advice() {
 
 # Prints why the box counts as having a database server; fails when it has
 # none. A server that answers is enough (mysqladmin ping exits 0 even when it
-# refuses the login); so is any server package, running or not.
+# refuses the login); so is any server package, running or not. The ping
+# reads no option file (Installer DEVELOPMENT-RULES section 2): a stale or
+# foreign /root/.my.cnf does not decide whether a server is there. It goes
+# to the socket of the server's own configuration; a server elsewhere is
+# found by its package.
 database_server_found() {
-    local admin p hit
+    local admin p hit sock
     local -a globs
+    sock=$(mysql_engine_socket)
     for admin in mysqladmin mariadb-admin; do
         command -v "$admin" >/dev/null 2>&1 || continue
-        if run_bounded 15 "$admin" --connect-timeout=5 ping </dev/null >/dev/null 2>&1; then
+        if MYSQL_TEST_LOGIN_FILE=/dev/null run_bounded 15 "$admin" --no-defaults --socket="$sock" --connect-timeout=5 ping </dev/null >/dev/null 2>&1; then
             echo "a database server answers ($admin ping)"
             return 0
         fi
