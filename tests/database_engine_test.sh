@@ -329,6 +329,15 @@ has "marker and mysql-server: says why" "stopped before root had a password" "$(
 hasnt "marker and mysql-server: the server is not kept" "DECIDED" "$(out)"
 decide ""
 has "marker, server removed: the run goes on" "DECIDED skip=0" "$(out)"
+# Re-review M1: a kill during the package install left the first start's
+# settings too; with nothing else left they go with the marker.
+child decidecnf "report_fail() { echo \"FAIL \$*\"; }
+database_skip_decide
+echo \"DECIDED skip=\$SKIP_DATABASE\""
+touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"; mkdir -p "$D/first-start"
+run
+has "marker and first start settings, nothing else: the run goes on" "DECIDED skip=0" "$(out)"
+[[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings, nothing else: all of it is removed" || nok "marker and first start settings, nothing else: all of it is removed"
 [[ ! -e "$D/root-open-marker" ]] && ok "marker, server removed: the marker is cleared" || nok "marker, server removed: the marker is cleared"
 
 # A kill no trap sees, while mysqld waits to answer: the marker stays, and
@@ -354,6 +363,8 @@ mkdir -p "$D/datadir/mysql"; touch "$D/datadir/ibdata1"
 run
 eq "kept data directory: the install stops" "1" "$RC"
 has "kept data directory: says why" "root already has a password on this server's data directory" "$(out)"
+has "kept data directory: says how to keep it (re-review M2)" "To keep that server: put its root login into" "$(out)"
+has "kept data directory: says how to remove it" "systemctl disable --now mysqld, dnf -y remove mysql-server" "$(out)"
 stopped && nok "kept data directory: mysqld is not stopped" || ok "kept data directory: mysqld is not stopped"
 [[ ! -e "$D/root-open-marker" ]] && ok "kept data directory: no root-open marker" || nok "kept data directory: no root-open marker"
 

@@ -3547,7 +3547,7 @@ install_mysql_engine() {
             MYSQL_ROOT_OPEN=0
             MYSQL_ROOT_SAFE=1
             rm -f "$MYSQL_ROOT_OPEN_MARKER"
-            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?); mysqld runs with its own settings and is not enabled"
+            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?); mysqld runs with its own settings and is not enabled. To keep that server: put its root login into ${ROOT_MY_CNF} ([client] user= and password=), run systemctl enable mysqld, then run the installer again without --database. Otherwise: systemctl disable --now mysqld, dnf -y remove mysql-server and move ${MYSQL_DATADIR} away"
         fi
         mysql_engine_failed "root's password could not be set"
     fi
@@ -3733,7 +3733,11 @@ database_skip_decide() {
             report_fail check_existing_server existing_server
             exit 1
         fi
-        rm -f "$MYSQL_ROOT_OPEN_MARKER"
+        # Nothing of it is left but the marker and, after a kill during the
+        # package install, the first start's settings: no server reads them
+        # any more (re-review M1).
+        rm -f "$MYSQL_ROOT_OPEN_MARKER" "$MYSQL_FIRST_START_CNF"
+        rm -rf "$MYSQL_FIRST_START_DIR"
     fi
     if ((SKIP_DATABASE)); then
         DATABASE_SKIP_REASON="--skip-database"
