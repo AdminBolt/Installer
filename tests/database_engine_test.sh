@@ -320,6 +320,7 @@ decide() { # $1: rpm list
 database_skip_decide
 echo \"DECIDED skip=\$SKIP_DATABASE\""
     touch "$D/root-open-marker"
+    printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"
     printf '%s\n' "$1" >"$D/fake/rpm"
     run
 }
@@ -327,8 +328,10 @@ decide mysql-server
 eq "marker and mysql-server: the next run is refused" "1" "$RC"
 has "marker and mysql-server: says why" "stopped before root had a password" "$(out)"
 hasnt "marker and mysql-server: the server is not kept" "DECIDED" "$(out)"
+[[ -e "$D/first-start.cnf" ]] && ok "marker and mysql-server: the first start's settings stay" || nok "marker and mysql-server: the first start's settings stay"
 decide ""
 has "marker, server removed: the run goes on" "DECIDED skip=0" "$(out)"
+[[ ! -e "$D/root-open-marker" ]] && ok "marker, server removed: the marker is cleared" || nok "marker, server removed: the marker is cleared"
 # Re-review M1: a kill during the package install left the first start's
 # settings too; with nothing else left they go with the marker.
 child decidecnf "report_fail() { echo \"FAIL \$*\"; }
@@ -338,7 +341,14 @@ touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking
 run
 has "marker and first start settings, nothing else: the run goes on" "DECIDED skip=0" "$(out)"
 [[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings, nothing else: all of it is removed" || nok "marker and first start settings, nothing else: all of it is removed"
-[[ ! -e "$D/root-open-marker" ]] && ok "marker, server removed: the marker is cleared" || nok "marker, server removed: the marker is cleared"
+# ...but not while dnf runs: another installer run may have just written them.
+child decidednf "report_fail() { echo \"FAIL \$*\"; }
+pgrep() { [[ \"\$*\" == *dnf* ]]; }
+database_skip_decide
+echo \"DECIDED skip=\$SKIP_DATABASE\""
+touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"
+run
+[[ -e "$D/first-start.cnf" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings while dnf runs: the settings stay" || nok "marker and first start settings while dnf runs: the settings stay"
 
 # A kill no trap sees, while mysqld waits to answer: the marker stays, and
 # mysqld was only started, never enabled.
@@ -567,10 +577,11 @@ at mysqlpkg
 child decidedir "report_fail() { echo \"FAIL \$*\"; }
 database_skip_decide
 echo \"DECIDED skip=\$SKIP_DATABASE\""
-touch "$D/root-open-marker"; : >"$D/fake/rpm"; mkdir -p "$D/datadir/mysql"
+touch "$D/root-open-marker"; : >"$D/fake/rpm"; mkdir -p "$D/datadir/mysql"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"
 run
 eq "marker and a data directory left: the next run is refused" "1" "$RC"
 [[ -e "$D/root-open-marker" ]] && ok "marker and a data directory left: the marker stays" || nok "marker and a data directory left: the marker stays"
+[[ -e "$D/first-start.cnf" ]] && ok "marker and a data directory left: the first start's settings stay" || nok "marker and a data directory left: the first start's settings stay"
 
 # ---------------------------------------------------------------------------
 echo "# Stage 1: dnf's test of the MySQL install (QA F1)"

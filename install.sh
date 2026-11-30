@@ -3736,8 +3736,13 @@ database_skip_decide() {
         # Nothing of it is left but the marker and, after a kill during the
         # package install, the first start's settings: no server reads them
         # any more (re-review M1).
-        rm -f "$MYSQL_ROOT_OPEN_MARKER" "$MYSQL_FIRST_START_CNF"
-        rm -rf "$MYSQL_FIRST_START_DIR"
+        rm -f "$MYSQL_ROOT_OPEN_MARKER"
+        # Not while a package install runs: another installer run may have
+        # just written them for its own first start (re-review 2, L2).
+        if ! pgrep -x dnf >/dev/null 2>&1; then
+            rm -f "$MYSQL_FIRST_START_CNF"
+            rm -rf "$MYSQL_FIRST_START_DIR"
+        fi
     fi
     if ((SKIP_DATABASE)); then
         DATABASE_SKIP_REASON="--skip-database"
