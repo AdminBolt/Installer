@@ -69,18 +69,34 @@ fi
 exit 1
 EOF
 cp "$T/bin/mysqladmin" "$T/bin/mariadb-admin"
+# dnf_test_fails present = the transaction test fails, as with the file
+# conflict on CloudLinux 9 (QA F1). An install that is not a test puts
+# mysql-server into the rpm list, as the real one does.
 cat >"$T/bin/dnf" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_DIR/dnf.log"
 case " $* " in
     *" repolist "*) cat "$FAKE_DIR/repolist" 2>/dev/null; exit 0 ;;
     *" list "*) grep -qxF -- "${*: -1}" "$FAKE_DIR/avail" 2>/dev/null; exit ;;
+    *" --setopt=tsflags=test "*)
+        if [[ -e "$FAKE_DIR/dnf_test_fails" ]]; then
+            echo "Error: Transaction test error:" >&2
+            echo "  file /usr/share/mysql/charsets/Index.xml conflicts between attempted installs of mysql-common-8.4.13-1.module_el9.9.0+363+276dc84c.noarch and cl-MariaDB100-libs-10.0.38-4.module_el9.0.0+42+9161ab9a.cloudlinux.x86_64" >&2
+            exit 1
+        fi
+        exit 0 ;;
+    *" install "*mysql-server*) echo mysql-server >>"$FAKE_DIR/rpm" ;;
 esac
 exit 0
 EOF
+# refresh_fails holds how many refresh-database-server calls fail.
 cat >"$T/bin/bolt-cli" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_DIR/bolt-cli.log"
+if [[ "$1" == refresh-database-server && -s "$FAKE_DIR/refresh_fails" ]]; then
+    n=$(cat "$FAKE_DIR/refresh_fails")
+    if ((n > 0)); then echo $((n - 1)) >"$FAKE_DIR/refresh_fails"; exit 1; fi
+fi
 exit 0
 EOF
 cat >"$T/bin/systemctl" <<'EOF'
@@ -124,6 +140,11 @@ if [[ -e "$FAKE_DIR/root_has_password" && "$1" == --no-defaults ]]; then
 fi
 case "$* $stdin" in
     *"SELECT VERSION()"*) cat "$FAKE_DIR/version" 2>/dev/null; exit 0 ;;
+    *"SELECT CONCAT(user,'@',host) FROM mysql.user"*)
+        echo "$*" >>"$FAKE_DIR/accounts.log"
+        [[ -e "$FAKE_DIR/accounts_fail" ]] && { echo "ERROR 1142 (42000): SELECT command denied" >&2; exit 1; }
+        [[ -e "$FAKE_DIR/extra_account" ]] && echo "evil@%"
+        exit 0 ;;
     *"ALTER USER"*) [[ -e "$FAKE_DIR/alter_fails" ]] && exit 1; exit 0 ;;
 esac
 exit 0
@@ -149,6 +170,7 @@ REPORT_EUID=0
 OS_RELEASE_FILE="$D/os-release"
 ROOT_MY_CNF="$D/my.cnf"
 MYSQL_ROOT_OPEN_MARKER="$D/root-open-marker"
+MYSQL_DATADIR="$D/datadir"
 AGENT_CONF="$D/agent.conf"
 $2
 EOF
@@ -208,6 +230,8 @@ mysql_install mysql8.4 8.4.3
 has "8.4: finished" "DONE skip=1 reason=MySQL 8.4 installed by --database=mysql8.4" "$(out)"
 has "8.4: the module stream is enabled" "-y -q module enable mysql:8.4" "$(cat "$D/fake/dnf.log")"
 has "8.4: mysql-server installed" "-y install mysql-server" "$(cat "$D/fake/dnf.log")"
+has "8.4: with the distribution's /etc/my.cnf (QA F1)" "-y install mysql-server mariadb-connector-c-config" "$(cat "$D/fake/dnf.log")"
+has "8.4: a new data directory is checked for accounts" "--defaults-file=" "$(cat "$D/fake/accounts.log" 2>/dev/null)"
 has "8.4: mysqld started" "start mysqld" "$(cat "$D/fake/systemctl.log")"
 has "8.4: mysqld enabled" "enable mysqld" "$(cat "$D/fake/systemctl.log")"
 hasnt "8.4: never enabled with --now (before root's password)" "enable --now mysqld" "$(cat "$D/fake/systemctl.log")"
@@ -321,6 +345,7 @@ DATABASE_ENGINE=mysql8.0
 install_mysql_engine
 echo DONE"
 echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/root_has_password"
+mkdir -p "$D/datadir/mysql"; touch "$D/datadir/ibdata1"
 run
 eq "kept data directory: the install stops" "1" "$RC"
 has "kept data directory: says why" "root already has a password on this server's data directory" "$(out)"
@@ -339,16 +364,27 @@ eq "mysqld gone before the ALTER: the install stops" "1" "$RC"
 stopped && ok "mysqld gone before the ALTER: mysqld is stopped and disabled" || nok "mysqld gone before the ALTER: mysqld is stopped and disabled"
 [[ -e "$D/root-open-marker" ]] && ok "mysqld gone before the ALTER: the root-open marker stays" || nok "mysqld gone before the ALTER: the root-open marker stays"
 
-# A failed package install leaves the marker; with no server it is cleared
-# by the next run, with a half-installed one that run refuses it.
+# A failed package install that left no mysql-server: no server was
+# installed, so no marker is left behind (QA F2). One that left the package
+# installed (a failed scriptlet) keeps it: the next run refuses that server.
 child mysqlpkg "$STUBS
 DATABASE_ENGINE=mysql8.0
-dnf() { [[ \" \$* \" == *\" install \"* ]] && return 1; return 0; }
+dnf() { [[ \" \$* \" == *\" install \"* ]] && { [[ -e \"\$FAKE_DIR/half\" ]] && echo mysql-server >>\"\$FAKE_DIR/rpm\"; return 1; }; return 0; }
+rm() { [[ \" \$* \" == *root-open-marker* ]] && echo \"MARKER-REMOVED\"; command rm \"\$@\"; }
 install_mysql_engine
 echo DONE"
 run
 eq "package install fails: the install stops" "1" "$RC"
-[[ -e "$D/root-open-marker" ]] && ok "package install fails: the marker was written before it" || nok "package install fails: the marker was written before it"
+has "package install fails: the marker was written before it" "MARKER-REMOVED" "$(out)"
+[[ ! -e "$D/root-open-marker" ]] && ok "package install fails, no package: no marker is left" || nok "package install fails, no package: no marker is left"
+child mysqlhalf "$STUBS
+DATABASE_ENGINE=mysql8.0
+dnf() { [[ \" \$* \" == *\" install \"* ]] && { echo mysql-server >>\"\$FAKE_DIR/rpm\"; return 1; }; return 0; }
+install_mysql_engine
+echo DONE"
+run
+eq "package install fails, package left: the install stops" "1" "$RC"
+[[ -e "$D/root-open-marker" ]] && ok "package install fails, package left: the marker stays" || nok "package install fails, package left: the marker stays"
 at mysqlalter
 has "ALTER USER fails: says so" "mysqld was stopped and disabled" "$(out)"
 ls "$D"/my.cnf.new.* >/dev/null 2>&1 && nok "ALTER USER fails: no new login file is left" || ok "ALTER USER fails: no new login file is left"
@@ -400,6 +436,87 @@ stopped && ok "cut off while waiting: the EXIT trap stops mysqld" || nok "cut of
 mysql_install mysql8.0 8.0.46
 has "8.0: the mysql module is reset" "-y -q module reset mysql" "$(cat "$D/fake/dnf.log")"
 
+# Code review round 5 (Stachu): root of a new data directory is open for a
+# moment after the start. A password someone set then is not taken for a
+# kept data directory, and an account someone added then stops the server.
+child mysqlhostile "$STUBS
+DATABASE_ENGINE=mysql8.0
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/root_has_password"
+run
+eq "new data directory, root's password set by someone else: the install stops" "1" "$RC"
+has "new data directory, root's password set by someone else: says so" "got a password from someone else while it had none" "$(out)"
+stopped && ok "new data directory, root's password set by someone else: mysqld is stopped and disabled" || nok "new data directory, root's password set by someone else: mysqld is stopped and disabled"
+[[ -e "$D/root-open-marker" ]] && ok "new data directory, root's password set by someone else: the marker stays" || nok "new data directory, root's password set by someone else: the marker stays"
+
+child mysqlextra "$STUBS
+DATABASE_ENGINE=mysql8.4
+install_mysql_engine
+echo DONE"
+echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/extra_account"
+run
+eq "an account added while root was open: the install stops" "1" "$RC"
+has "an account added while root was open: names it" "accounts were added while root had no password: evil@%" "$(out)"
+stopped && ok "an account added while root was open: mysqld is stopped and disabled" || nok "an account added while root was open: mysqld is stopped and disabled"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "an account added while root was open: mysqld was never enabled" || ok "an account added while root was open: mysqld was never enabled"
+[[ -e "$D/root-open-marker" ]] && ok "an account added while root was open: the marker stays" || nok "an account added while root was open: the marker stays"
+ls "$D"/my.cnf.new.* >/dev/null 2>&1 && nok "an account added while root was open: no new login file is left" || ok "an account added while root was open: no new login file is left"
+
+child mysqlacctfail "$STUBS
+DATABASE_ENGINE=mysql8.0
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/accounts_fail"
+run
+eq "the accounts cannot be listed: the install stops" "1" "$RC"
+stopped && ok "the accounts cannot be listed: mysqld is stopped" || nok "the accounts cannot be listed: mysqld is stopped"
+
+child mysqlkeptacct "$STUBS
+DATABASE_ENGINE=mysql8.0
+install_mysql_engine
+echo \"DONE skip=\$SKIP_DATABASE\""
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping" "$D/fake/extra_account"
+mkdir -p "$D/datadir/mysql"; touch "$D/datadir/ibdata1"
+run
+has "a kept data directory with its own accounts: the install goes on" "DONE skip=1" "$(out)"
+[[ ! -s "$D/fake/accounts.log" ]] && ok "a kept data directory: its accounts are not taken as added" || nok "a kept data directory: its accounts are not taken as added"
+
+# ---------------------------------------------------------------------------
+echo "# Stage 1: dnf's test of the MySQL install (QA F1)"
+# ---------------------------------------------------------------------------
+precheck() { # $1 engine, $2 "fail" for a transaction test that fails
+    child precheck "$STUBS
+DATABASE_ENGINE=$1
+mysql_engine_precheck
+echo PRECHECKED"
+    [[ "${2:-}" == fail ]] && touch "$D/fake/dnf_test_fails"
+    run
+}
+precheck mysql8.4 fail
+eq "a MySQL install dnf cannot run: refused in Stage 1" "1" "$RC"
+has "a MySQL install dnf cannot run: says nothing was installed" "MySQL 8.4 cannot be installed on this server: dnf's test of the install failed. Nothing was installed." "$(out)"
+has "a MySQL install dnf cannot run: shows dnf's reason" "conflicts between attempted installs of mysql-common" "$(out)"
+has "a MySQL install dnf cannot run: reported as the database step" "FAIL mariadb package_install_failed" "$(out)"
+hasnt "a MySQL install dnf cannot run: stops there" "PRECHECKED" "$(out)"
+has "the test names the packages the install takes" "-y --setopt=tsflags=test install mysql-server mariadb-connector-c-config" "$(cat "$D/fake/dnf.log")"
+grep -v -- "--setopt=tsflags=test" "$D/fake/dnf.log" | grep -q " install " && nok "nothing is installed by the test" || ok "nothing is installed by the test"
+eq "the module stream is reset again after a refusal" "-y -q module reset mysql" "$(tail -n 1 "$D/fake/dnf.log")"
+[[ ! -e "$D/root-open-marker" ]] && ok "a refused install leaves no marker" || nok "a refused install leaves no marker"
+precheck mysql8.4
+has "a MySQL install dnf can run: Stage 1 goes on" "PRECHECKED" "$(out)"
+has "8.4: the test runs with the mysql:8.4 stream" "-y -q module enable mysql:8.4" "$(cat "$D/fake/dnf.log")"
+eq "8.4: the module stream is reset after the test" "-y -q module reset mysql" "$(tail -n 1 "$D/fake/dnf.log")"
+precheck mysql8.0
+has "8.0: Stage 1 goes on" "PRECHECKED" "$(out)"
+hasnt "8.0: no module stream" "module enable" "$(cat "$D/fake/dnf.log")"
+child prestage 'declare -f stage_prerequisites'
+run
+pre=$(grep -n "mysql_engine_precheck" "$D/out" | head -n 1 | cut -d: -f1)
+dec=$(grep -n "database_skip_decide" "$D/out" | head -n 1 | cut -d: -f1)
+chk=$(grep -n "check_existing_server" "$D/out" | head -n 1 | cut -d: -f1)
+[[ -n "$pre" && -n "$dec" && -n "$chk" && "$dec" -lt "$pre" && "$pre" -lt "$chk" ]] && ok "Stage 1 tests the MySQL install after the database decision, before anything else" || nok "Stage 1 tests the MySQL install after the database decision, before anything else" "pre=$pre dec=$dec chk=$chk"
+
 # ---------------------------------------------------------------------------
 echo "# Stage 3 with MySQL"
 # ---------------------------------------------------------------------------
@@ -421,6 +538,33 @@ hasnt "no MariaDB profile" "manage-mariadb-default-profile" "$log"
 has "the panel reads the database server" "refresh-database-server" "$log"
 pw=$(sed -n 's/^password="\([0-9a-f]*\)"$/\1/p' "$D/my.cnf")
 has "the agent gets root's new login" "password=\"${pw}\"" "$(cat "$D/agent.conf")"
+
+# Review should-fix 4 and 5: a bolt-agent login that was not written, and a
+# refresh that failed twice, are listed as failed steps; one failed refresh
+# is tried again.
+stage3() { # $1 agent.conf present (1/0), $2 refresh failures
+    child stage3fail 'report_step_start() { :; }; report_step_result() { :; }; report_fail() { :; }
+set +e
+sleep() { :; }
+ssh_password_login_off() { :; }
+check_agent_setup_at_end() { :; }
+DATABASE_SKIP_DECIDED=1
+DATABASE_ENGINE=mysql8.4
+stage_configuration
+printf "STEP %s\n" "${FAILED_STEPS[@]}"'
+    echo 8.4.3 >"$D/fake/version"; touch "$D/fake/ping"
+    [[ "$1" == 1 ]] && printf '[security]\ntoken=abc\n\n[dbservers.mariadb]\ntype=mysql\nhost=localhost\nport=3306\nuser=root\npassword=old\n' >"$D/agent.conf"
+    echo "$2" >"$D/fake/refresh_fails"
+    run
+}
+stage3 0 0
+has "no agent.conf: the agent's login is a failed step" "STEP bolt-agent database login: " "$(out)"
+stage3 1 1
+hasnt "one failed refresh: tried again, no failed step" "STEP Database server refresh" "$(out)"
+eq "one failed refresh: tried twice" "2" "$(grep -c '^refresh-database-server' "$D/fake/bolt-cli.log")"
+hasnt "agent.conf there: no failed login step" "STEP bolt-agent database login" "$(out)"
+stage3 1 2
+has "two failed refreshes: a failed step with the command" "STEP Database server refresh: the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database" "$(out)"
 
 echo "# ${PASS} passed, ${FAIL} failed"
 ((FAIL == 0))
