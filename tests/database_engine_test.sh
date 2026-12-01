@@ -176,6 +176,7 @@ MYSQL_ROOT_OPEN_MARKER="$D/root-open-marker"
 MYSQL_DATADIR="$D/datadir"
 MYSQL_FIRST_START_CNF="$D/first-start.cnf"
 MYSQL_FIRST_START_DIR="$D/first-start"
+MYSQL_FIRST_START_END_MARKER="$D/first-start-ending"
 chown() { echo "chown \$*" >>"$D/fake/chown.log"; }
 AGENT_CONF="$D/agent.conf"
 $2
@@ -583,6 +584,144 @@ eq "marker and a data directory left: the next run is refused" "1" "$RC"
 [[ -e "$D/root-open-marker" ]] && ok "marker and a data directory left: the marker stays" || nok "marker and a data directory left: the marker stays"
 [[ -e "$D/first-start.cnf" ]] && ok "marker and a data directory left: the first start's settings stay" || nok "marker and a data directory left: the first start's settings stay"
 
+# QA round 4 F1: a TERM while the installer enables mysqld left it running on
+# the first start's private socket, its settings already removed, because the
+# EXIT trap took the first start for ended. It is ended only once mysqld was
+# restarted, so the trap does all of it again.
+# A systemctl that sends the given signal to the installer on its first
+# "enable mysqld", and otherwise acts as the fake on PATH.
+SYSTEMCTL_CUT='systemctl() {
+    echo "$*" >>"$FAKE_DIR/systemctl.log"
+    case "$*" in
+        "is-active --quiet "*) [[ -e "$FAKE_DIR/running-$3" ]]; return ;;
+        "enable mysqld") [[ -e "$FAKE_DIR/cut" ]] || { touch "$FAKE_DIR/cut"; kill -"$CUT_SIGNAL" $$; } ;;
+        "start "*|"restart "*) touch "$FAKE_DIR/running-$2" ;;
+        "stop "*|"disable --now "*) rm -f "$FAKE_DIR/running-${*: -1}" ;;
+    esac
+    return 0
+}'
+child mysqltermenable "$STUBS
+trap report_on_exit EXIT
+REPORT_MODE=off
+DATABASE_ENGINE=mysql8.0
+CUT_SIGNAL=TERM
+$SYSTEMCTL_CUT
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
+run
+hasnt "TERM while mysqld is enabled: did not finish" "DONE" "$(out)"
+[[ -e "$D/fake/cut" ]] && ok "TERM while mysqld is enabled: the signal came during systemctl enable" || nok "TERM while mysqld is enabled: the signal came during systemctl enable"
+eq "TERM while mysqld is enabled: enabled again by the EXIT trap" "2" "$(grep -cxF "enable mysqld" "$D/fake/systemctl.log")"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "TERM while mysqld is enabled: mysqld restarts with its own settings" || nok "TERM while mysqld is enabled: mysqld restarts with its own settings" "$(cat "$D/fake/systemctl.log")"
+[[ "$(grep -n '^enable mysqld' "$D/fake/systemctl.log" | tail -n 1 | cut -d: -f1)" -lt "$(grep -n '^restart mysqld' "$D/fake/systemctl.log" | tail -n 1 | cut -d: -f1)" ]] && ok "TERM while mysqld is enabled: the restart comes after the enable" || nok "TERM while mysqld is enabled: the restart comes after the enable"
+[[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "TERM while mysqld is enabled: nothing of the first start is left" || nok "TERM while mysqld is enabled: nothing of the first start is left"
+[[ ! -e "$D/first-start-ending" && ! -e "$D/root-open-marker" ]] && ok "TERM while mysqld is enabled: no marker is left" || nok "TERM while mysqld is enabled: no marker is left"
+grep -q 'password="[0-9a-f]\{48\}"' "$D/my.cnf" 2>/dev/null && ok "TERM while mysqld is enabled: root's login is in my.cnf" || nok "TERM while mysqld is enabled: root's login is in my.cnf"
+stopped && nok "TERM while mysqld is enabled: mysqld is not stopped" || ok "TERM while mysqld is enabled: mysqld is not stopped"
+
+# A kill no trap sees there (SIGKILL, a reboot): the ending marker stays and
+# says what is left; root's login is already in place.
+child mysqlkillenable "$STUBS
+DATABASE_ENGINE=mysql8.0
+CUT_SIGNAL=KILL
+$SYSTEMCTL_CUT
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
+run
+hasnt "killed while mysqld is enabled: did not finish" "DONE" "$(out)"
+eq "killed while mysqld is enabled: the ending marker says enable" "enable" "$(sed -n 1p "$D/first-start-ending" 2>/dev/null)"
+[[ ! -e "$D/root-open-marker" ]] && ok "killed while mysqld is enabled: no root-open marker (root has its password)" || nok "killed while mysqld is enabled: no root-open marker (root has its password)"
+grep -q 'password="[0-9a-f]\{48\}"' "$D/my.cnf" 2>/dev/null && ok "killed while mysqld is enabled: root's login is in my.cnf" || nok "killed while mysqld is enabled: root's login is in my.cnf"
+
+# A kill where the root-open marker goes: the ending marker is already there,
+# with the file that holds root's new login.
+child mysqlkillmark "$STUBS
+DATABASE_ENGINE=mysql8.0
+rm() { [[ \" \$* \" == *root-open-marker* ]] && kill -KILL \$\$; command rm \"\$@\"; }
+install_mysql_engine
+echo DONE"
+echo 8.0.46 >"$D/fake/version"; touch "$D/fake/ping"
+run
+eq "killed at the root-open marker: the ending marker says enable" "enable" "$(sed -n 1p "$D/first-start-ending" 2>/dev/null)"
+login=$(sed -n 2p "$D/first-start-ending" 2>/dev/null)
+[[ "$login" == "$D/my.cnf.new."* && -f "$login" ]] && ok "killed at the root-open marker: it names root's new login" || nok "killed at the root-open marker: it names root's new login" "$login"
+grep -q 'password="[0-9a-f]\{48\}"' "$login" 2>/dev/null && ok "killed at the root-open marker: that file holds the login" || nok "killed at the root-open marker: that file holds the login"
+
+# Every other way out leaves no ending marker.
+mysql_install mysql8.4 8.4.3
+[[ ! -e "$D/first-start-ending" ]] && ok "a finished install leaves no ending marker" || nok "a finished install leaves no ending marker"
+for c in mysqlcutset mysqlkept mysqlalter mysqlpkg mysqlsig; do
+    at "$c"
+    [[ ! -e "$D/first-start-ending" ]] && ok "$c: no ending marker is left" || nok "$c: no ending marker is left"
+done
+at mysqlrestart
+eq "mysqld does not start again: the ending marker stays for the next run" "enable" "$(sed -n 1p "$D/first-start-ending" 2>/dev/null)"
+
+# The next run ends what the killed run left.
+ending() { # $1 name, $2 mode, $3 rpm list, $4 extra code before the decision
+    child "$1" "report_fail() { echo \"FAIL \$*\"; }
+${4:-}
+database_skip_decide
+echo \"DECIDED skip=\$SKIP_DATABASE\""
+    printf '%s\n' "$3" >"$D/fake/rpm"
+    printf '[client]\nuser=root\npassword="%s"\n' "$(printf 'a%.0s' {1..48})" >"$D/my.cnf.new.Ab12Cd"
+    printf '%s\n%s\n' "$2" "$D/my.cnf.new.Ab12Cd" >"$D/first-start-ending"
+    printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"
+    mkdir -p "$D/first-start"
+    printf '[client]\nuser=root\npassword="old"\n' >"$D/my.cnf"
+    touch "$D/fake/ping"
+}
+ending endenable enable mysql-server
+run
+eq "ending marker: the next run goes on" "0" "$RC"
+has "ending marker: says what it does" "stopped while the first start of its MySQL server was ending" "$(out)"
+grep -q "password=\"$(printf 'a%.0s' {1..48})\"" "$D/my.cnf" && ok "ending marker: root's login goes into my.cnf" || nok "ending marker: root's login goes into my.cnf"
+[[ ! -e "$D/my.cnf.new.Ab12Cd" ]] && ok "ending marker: no login file is left" || nok "ending marker: no login file is left"
+[[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "ending marker: the first start's settings are gone" || nok "ending marker: the first start's settings are gone"
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && ok "ending marker: mysqld is enabled" || nok "ending marker: mysqld is enabled"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "ending marker: mysqld restarts with its own settings" || nok "ending marker: mysqld restarts with its own settings"
+[[ ! -e "$D/first-start-ending" ]] && ok "ending marker: removed once done" || nok "ending marker: removed once done"
+has "ending marker: the server is then kept" "DECIDED skip=1" "$(out)"
+
+ending endkeep keep mysql-server
+run
+grep -qxF "enable mysqld" "$D/fake/systemctl.log" && nok "ending marker of a kept data directory: mysqld is not enabled" || ok "ending marker of a kept data directory: mysqld is not enabled"
+grep -qxF "restart mysqld" "$D/fake/systemctl.log" && ok "ending marker of a kept data directory: mysqld restarts with its own settings" || nok "ending marker of a kept data directory: mysqld restarts with its own settings"
+
+ending endopen enable mysql-server
+touch "$D/root-open-marker"
+run
+has "ending and root-open markers: root has its password, the run goes on" "DECIDED skip=1" "$(out)"
+hasnt "ending and root-open markers: not refused" "stopped before root had a password" "$(out)"
+[[ ! -e "$D/root-open-marker" ]] && ok "ending and root-open markers: the root-open marker goes" || nok "ending and root-open markers: the root-open marker goes"
+
+ending endgone enable ""
+rm -f "$D/fake/ping"
+run
+has "ending marker, mysql-server removed: the run goes on" "DECIDED skip=0" "$(out)"
+[[ ! -e "$D/first-start-ending" && ! -e "$D/first-start.cnf" && ! -e "$D/first-start" ]] && ok "ending marker, mysql-server removed: all of it is removed" || nok "ending marker, mysql-server removed: all of it is removed"
+[[ -e "$D/fake/systemctl.log" ]] && nok "ending marker, mysql-server removed: mysqld is not touched" || ok "ending marker, mysql-server removed: mysqld is not touched"
+
+ending endfail enable mysql-server 'systemctl() { echo "$*" >>"$FAKE_DIR/systemctl.log"; [[ "$1" == restart ]] && return 1; return 0; }'
+run
+eq "ending marker, mysqld does not start: the install stops" "1" "$RC"
+has "ending marker, mysqld does not start: says so" "mysqld did not start again with its own settings" "$(out)"
+has "ending marker, mysqld does not start: reported" "FAIL check_existing_server existing_server" "$(out)"
+[[ -e "$D/first-start-ending" ]] && ok "ending marker, mysqld does not start: the marker stays for the next run" || nok "ending marker, mysqld does not start: the marker stays for the next run"
+
+# Only a login file of the installer's own name is moved.
+for bad in "$D/elsewhere" "$D/my.cnf.new.Ab12Cd/../elsewhere" "$D/my.cnf.new.link"; do
+    ending endbadlogin enable mysql-server
+    printf 'x\n' >"$D/elsewhere"
+    ln -s "$D/elsewhere" "$D/my.cnf.new.link"
+    printf 'enable\n%s\n' "$bad" >"$D/first-start-ending"
+    run
+    grep -q 'password="old"' "$D/my.cnf" && ok "ending marker naming ${bad#"$D"/}: my.cnf is not replaced" || nok "ending marker naming ${bad#"$D"/}: my.cnf is not replaced"
+    [[ -f "$D/elsewhere" ]] && ok "ending marker naming ${bad#"$D"/}: that file stays" || nok "ending marker naming ${bad#"$D"/}: that file stays"
+done
+
 # ---------------------------------------------------------------------------
 echo "# Stage 1: dnf's test of the MySQL install (QA F1)"
 # ---------------------------------------------------------------------------
@@ -666,6 +805,31 @@ eq "one failed refresh: tried twice" "2" "$(grep -c '^refresh-database-server' "
 hasnt "agent.conf there: no failed login step" "STEP bolt-agent database login" "$(out)"
 stage3 1 2
 has "two failed refreshes: a failed step with the command" "STEP Database server refresh: the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database" "$(out)"
+
+# A database server that is kept (a rerun after an earlier --database run
+# stopped before the panel read its server, a converted server): the panel
+# reads it too; a refresh that fails twice is a warning, as for the login.
+stage3skip() { # $1 refresh failures
+    child stage3skip 'report_step_start() { :; }; report_step_result() { :; }; report_fail() { :; }
+set +e
+sleep() { :; }
+ssh_password_login_off() { :; }
+check_agent_setup_at_end() { :; }
+DATABASE_SKIP_DECIDED=1
+SKIP_DATABASE=1
+stage_configuration
+printf "STEP %s\n" "${FAILED_STEPS[@]}"'
+    printf '[client]\nuser=root\npassword="pw"\n' >"$D/my.cnf"
+    printf '[security]\ntoken=abc\n\n[dbservers.mariadb]\ntype=mysql\nhost=localhost\nport=3306\nuser=root\npassword=old\n' >"$D/agent.conf"
+    echo "$1" >"$D/fake/refresh_fails"
+    run
+}
+stage3skip 0
+has "kept database server: the panel reads it" "refresh-database-server" "$(cat "$D/fake/bolt-cli.log")"
+hasnt "kept database server: no MariaDB install" "manage-mariadb --action=install" "$(cat "$D/fake/bolt-cli.log")"
+stage3skip 2
+has "kept database server, refresh fails twice: a warning with the command" "the panel could not read the database server; run bolt-cli refresh-database-server" "$(out)"
+hasnt "kept database server, refresh fails twice: no failed step" "STEP Database server refresh" "$(out)"
 
 echo "# ${PASS} passed, ${FAIL} failed"
 ((FAIL == 0))
