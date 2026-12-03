@@ -133,7 +133,18 @@ readonly CPANEL_OWNED_STEPS=(
     "postfix_profiles cpanel-exim"
     "dovecot cpanel-dovecot"
     "dovecot_profiles cpanel-dovecot"
+    "system_email cpanel-exim"
 )
+# AB-2618: the steps among them that cannot install while cPanel's package is
+# there (dnf refuses them with rpm conflicts or "obsoletes"); in a conversion
+# they are not run at all (skip_cpanel_owned_step). Dovecot profiles is among
+# them too (AB-2723): it does not fail, it replaces /etc/dovecot/dovecot.conf
+# with AdminBolt's and restarts dovecot, and cPanel's own Dovecot then stops
+# serving mail until the cutover. The conversion applies it at the cutover.
+# System email follows it: its accounts are mailboxes of AdminBolt's mail
+# database, which the Dovecot profiles create, and opening the database
+# before them leaves an empty file the profiles then keep.
+readonly CPANEL_SKIPPED_STEPS=(powerdns postfix postfix_profiles dovecot dovecot_profiles system_email)
 # Steps left to the conversion, "<step>: <why>", listed in the closing summary.
 CONVERSION_STEPS=()
 # Outcome of the last run_or_warn: ok, failed, deferred or conversion.
@@ -286,7 +297,10 @@ REPORT_REPO_UNREACHABLE=0
 INSTALL_MARKER_CREATED=0
 
 # convert: bolt-migrate's in-place conversion of a cPanel server (AB-2447).
-REPORT_CHANNELS="direct get-script web-installer vultr akamai node image-build test hostinger digitalocean aws azure convert"
+# ai-assistant: the one-line install an AI assistant runs for the user, as the
+# public MCP tool install_adminbolt of the AI hub hands it out (AB-2785); the
+# install events receiver accepts the same list.
+REPORT_CHANNELS="direct get-script web-installer vultr akamai node image-build test hostinger digitalocean aws azure convert ai-assistant"
 REPORT_REASONS="not_root unsupported_os invalid_argument missing_command port_in_use existing_server repo_download_failed package_install_failed agent_install_failed panel_scriptlet_failed agent_panel_connect_failed required_step_failed readiness_check_failed interrupted unclassified"
 
 # Prints the class of one install step id for the report: required (its failure
@@ -820,7 +834,7 @@ _report_finish() {
     local duration=$(($(date +%s) - REPORT_START))
     ((duration >= 0 && duration <= 86400)) || duration=0
     local trial cutover=""
-    trial=$(_report_clean "$REPORT_TRIAL" '^(ok|failed|skipped)$' "")
+    trial=$(_report_clean "$REPORT_TRIAL" '^(ok|pending|full|licensed|failed|skipped)$' "")
     # AB-2447: only a conversion that left steps to the cutover sends the field.
     if [[ -n "$REPORT_CUTOVER_STEPS" ]]; then
         cutover=",\"cutover_steps\":$(_report_json_steps "$REPORT_CUTOVER_STEPS")"
@@ -2330,6 +2344,7 @@ run_or_warn() {
     STEP_REPOSITORY=""
     LAST_STEP_RESULT=skipped
     skip_left_out_step "$step" "$desc" "$cmd" && return 0
+    skip_cpanel_owned_step "$step" "$desc" && return 0
     print_info "$desc"
     report_step_start "$step"
     out=$(mktemp)
@@ -2497,6 +2512,27 @@ cpanel_owner_of_step() {
     return 1
 }
 
+# AB-2618: in a cPanel conversion a step of CPANEL_SKIPPED_STEPS whose
+# service cPanel's own package still owns (cpanel_owner_of_step) is not run
+# at all: dnf could only fail on it with a long list of rpm conflicts, which
+# looked like a broken install on a live server. One line says it is installed at the cutover, where
+# bolt-migrate installs it once cPanel is stopped; the step is reported as
+# left to the cutover (AB-2447), never as failed. Any other step runs, and a
+# failure of it stays a failure. bolt-migrate looks for this function to
+# know the installer no longer prints those failures.
+skip_cpanel_owned_step() {
+    local step="$1" desc="$2" owner skipped=0 s
+    for s in "${CPANEL_SKIPPED_STEPS[@]}"; do [[ "$s" == "$step" ]] && skipped=1; done
+    ((skipped)) || return 1
+    owner=$(cpanel_owner_of_step "$step") || return 1
+    echo -e "${CYAN}CONVERSION:${NC} ${desc}: cPanel's ${owner} owns it now, installed at the cutover"
+    report_step_cutover "$step"
+    CONVERSION_STEPS+=("${desc}: cPanel's ${owner} still owns it, installed at the cutover")
+    LAST_STEP_RESULT=conversion
+    echo -e ""
+    return 0
+}
+
 # Closing summary of every failed step, whatever the outcome (AB-1379).
 # Sets CRITICAL_FAILED=1 when a critical component is among them.
 print_failure_summary() {
@@ -2554,21 +2590,58 @@ selinux_not_enforcing() {
     return 1
 }
 
-# Sets the caller's TRIAL_LICENCE_OK to 1 when a trial licence was issued.
-# Same output as run_or_warn, but bolt-cli is called directly with the
-# address as one argument: the address never becomes part of a command text
-# and never goes through eval (AB-2211). A refused request only warns.
+# Sets the caller's TRIAL_RESULT to what the panel's trial request did
+# (AB-2785, QA): ok (a trial runs now), pending (a trial waits for the
+# e-mail confirmation and the License page), full (billing issued a full
+# licence), licensed (the server already had one: nothing requested) or
+# failed. bolt-cli exits 0 for all but failed, so its line tells them apart
+# (the panel's bolt:request-trial-license); an exit 0 with none of these
+# lines (an older panel) counts as ok, as before. Same output as
+# run_or_warn, but bolt-cli is called directly with the address as one
+# argument: the address never becomes part of a command text and never goes
+# through eval (AB-2211). A refused request only warns.
 request_trial_licence() {
-    local desc="Request trial licence"
+    local desc="Request trial licence" out rc=0
     print_info "$desc"
     report_step_start ""
-    if bolt-cli request-trial-license "--email=${ADMIN_EMAIL}"; then
-        TRIAL_LICENCE_OK=1
+    out=$(bolt-cli request-trial-license "--email=${ADMIN_EMAIL}" 2>&1) || rc=$?
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    TRIAL_RESULT=$(trial_result_of "$rc" "$out")
+    if [[ "$TRIAL_RESULT" != failed ]]; then
         print_success "$desc completed"; report_step_result "" ok
     else
         echo -e "${YELLOW}WARNING:${NC} $desc failed (continuing)"; report_step_result "" failed
     fi
     echo -e ""
+}
+
+# The end NOTE about the trial licence, by TRIAL_RESULT (AB-2785).
+print_trial_note() {
+    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-}" = pending ]; then
+        echo -e "${YELLOW}NOTE:${NC} Trial licence created but not active yet: click the confirmation link sent to ${ADMIN_EMAIL}, then activate the trial on the panel's License page.\n"
+    elif [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-}" = licensed ]; then
+        echo -e "${YELLOW}NOTE:${NC} This server already has a licence, so no trial licence was requested.\n"
+    fi
+    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_RESULT:-failed}" = failed ]; then
+        # QA finding 2: "the installation itself succeeded" only when it did.
+        if [ "$CRITICAL_FAILED" -eq 1 ]; then
+            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). Activate a licence on the panel's License page.\n"
+        else
+            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). The installation itself succeeded and the panel is usable; activate a licence on its License page.\n"
+        fi
+    fi
+}
+
+# trial_result_of <exit code> <output of bolt-cli request-trial-license>
+trial_result_of() {
+    if [[ "$1" -ne 0 ]]; then echo failed; return; fi
+    case "$2" in
+        *"A license is already configured; skipping trial request."*) echo licensed ;;
+        *"Trial created, waiting for e-mail confirmation."*) echo pending ;;
+        *"Trial license activated for 24 hours."*) echo ok ;;
+        *"License activated."*) echo full ;;
+        *) echo ok ;;
+    esac
 }
 
 # ---------- Stage 2: Prepare → Prerequisite packages → Bolt packages ----------
@@ -3115,11 +3188,11 @@ stage_configuration() {
     check_agent_setup_at_end
     # Trial licence last: nothing in the install depends on it, and the licence server refuses repeats
     # per e-mail and per IP, which must never abort an otherwise complete installation.
-    local TRIAL_LICENCE_OK=0
+    local TRIAL_RESULT=""
     if [[ -n "$ADMIN_EMAIL" ]]; then
         request_trial_licence
         # Its own report field; never part of the install result.
-        if [[ "${TRIAL_LICENCE_OK}" -eq 1 ]]; then report_trial_licence ok; else report_trial_licence failed; fi
+        report_trial_licence "$TRIAL_RESULT"
     else
         report_trial_licence skipped
         print_info "No --email= provided; skipping trial licence request. Activate a licence later on the panel's License page."
@@ -3194,14 +3267,7 @@ stage_configuration() {
         echo -e "${BOLD}${GREEN}|          Installation Completed Successfully             |${NC}"
         echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}\n"
     fi
-    if [ -n "${ADMIN_EMAIL}" ] && [ "${TRIAL_LICENCE_OK}" -eq 0 ]; then
-        # QA finding 2: "the installation itself succeeded" only when it did.
-        if [ "$CRITICAL_FAILED" -eq 1 ]; then
-            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). Activate a licence on the panel's License page.\n"
-        else
-            echo -e "${YELLOW}NOTE:${NC} Trial licence not issued (request refused or licence server unreachable). The installation itself succeeded and the panel is usable; activate a licence on its License page.\n"
-        fi
-    fi
+    print_trial_note
     print_left_out_components
     [ -n "${SSO_URL:-}" ] && echo -e "${BOLD}${CYAN}--- Access ---${NC}\n${GREEN}Admin Panel:${NC}\n${BOLD}${SSO_URL}${NC}\n"
     # AB-2069: nothing here used to say which login the panel takes, and the
@@ -4001,7 +4067,7 @@ print_usage() {
     echo "--skip-apache runs no Apache step (manage-my-apache and its default profile); the web server is then the caller's to set up."
     echo "--cpanel-conversion is passed by bolt-migrate when it converts a live cPanel server in place (a cPanel server with --skip-apache is recognised by itself): PowerDNS, Postfix and Dovecot that cannot install because cPanel's cpanel-pdns, cpanel-exim or cpanel-dovecot still owns them are listed as left to the conversion, which installs them at the cutover, and do not fail the install. Without cPanel's package a failure stays a failure."
     echo "If --mariadb-version is not provided, MariaDB ${DEFAULT_MARIADB_SERIES} is installed (long-term series, supported until 2029); --mariadb-version=10.11 installs the previous long-term series (supported until 2028). A server that already has a database server keeps it as it is (see --skip-database)."
-    echo "If --email is provided, a 24h trial licence is requested for that address at the very end of the install (clicking the e-mailed confirmation link extends it to the full trial period); the install completes even if the request is refused."
+    echo "If --email is provided, a 24h trial licence is requested for that address at the very end of the install (clicking the e-mailed confirmation link extends it to the full trial period); the install completes even if the request is refused. An address that is not name@domain.tld, an empty --email= or --email without \"=\" stops the install before anything is installed."
     echo "Without --email the install proceeds unlicensed; activate on the panel's License page."
     echo "The installer is meant for a fresh server. It stops when it finds a web, mail, DNS or database server, a firewall with rules of its own, or files in /home or /var/www, and lists what the install would replace. --force-existing-server installs anyway, after backing up /etc, /var/spool/cron, /root/.my.cnf, /usr/bin/mlmmj-make-ml.sh and the files the install writes in /var/www/html to /root/adminbolt-preinstall-backup-<date>/. A cPanel server that bolt-migrate converts in place (--cpanel-conversion or --skip-apache, with cPanel installed) is not checked, and is backed up only with --force-existing-server."
     echo "--without leaves optional components out, for servers with little memory (comma-separated; everything is installed by default):"
@@ -4016,8 +4082,34 @@ print_usage() {
     echo "If --ssh-key is provided (a public key, or an https:// URL serving keys), the key is added to root's authorized_keys; SSH password login for root is turned off at the end only after a root sign-in with that key is seen (at a terminal the installer waits up to 10 minutes for one), otherwise it stays on."
 }
 
+# email_valid <address>: true when the panel's trial request takes the address
+# (bolt-cli request-trial-license checks it with PHP's FILTER_VALIDATE_EMAIL).
+# AB-2785, QA: the old check took addresses the panel refuses (a dot at the
+# start or end of the name, two dots in a row, a hyphen at the edge of a
+# domain part), so the whole install ran and no trial was created. The rule
+# is FILTER_VALIDATE_EMAIL's: a name of letters, digits and
+# ! # % & ' * + / = ? ^ _ { | } ~ - in dot-separated parts, at most 64
+# characters; a domain of parts made of letters and digits with hyphens only
+# inside, each at most 63 characters, the last one starting with a letter;
+# at most 254 characters in all. Refused on purpose although PHP takes them
+# (AB-2211): $ and ` (no real address needs them), quoted names and IP
+# literals. tests/email_cases.tsv lists the addresses all sides agree on.
+email_valid() {
+    local LC_ALL=C email="$1" name domain
+    local part='[A-Za-z0-9!#%&'"'"'*+/=?^_{|}~-]+'
+    local label='[A-Za-z0-9]+(-+[A-Za-z0-9]+)*'
+    local re="^${part}(\.${part})*@(${label}\.)+[A-Za-z][A-Za-z0-9]*(-+[A-Za-z0-9]+)*\$"
+    [[ "$email" =~ $re ]] || return 1
+    name="${email%@*}" domain="${email##*@}"
+    ((${#email} <= 254 && ${#name} <= 64)) || return 1
+    [[ ! "$domain" =~ [^.]{64} ]]
+}
+
 main() {
     local AGENT_VERSION_GIVEN=0
+    # AB-2785: --email given at all, so an empty value is refused instead of
+    # installing without the trial that was asked for.
+    local EMAIL_GIVEN=0
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4032,6 +4124,13 @@ main() {
                 ;;
             --email=*)
                 ADMIN_EMAIL="${arg#--email=}"
+                EMAIL_GIVEN=1
+                ;;
+            --email)
+                # "--email a@b.c" would otherwise install without the trial
+                # without a word: the address goes after "--email=".
+                ADMIN_EMAIL=""
+                EMAIL_GIVEN=1
                 ;;
             --mariadb-version=*)
                 MARIADB_SERIES="${arg#--mariadb-version=}"
@@ -4162,15 +4261,18 @@ main() {
         exit 1
     fi
 
-    # Before the @: letters, digits and most other characters RFC 5322 allows
-    # in an address (! # % & ' * + / = ? ^ _ { | } ~ . -); after it: a domain
-    # of letters, digits, hyphens and dots. Refused before anything is
-    # installed (AB-2211): $ and ` (valid by the RFC, but no real address
-    # needs them), quotes, ;, any whitespace and control characters. The
-    # address still only ever reaches bolt-cli as one argument.
-    local email_re="^[A-Za-z0-9!#%&'*+/=?^_{|}~.-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+\$"
-    if [[ -n "$ADMIN_EMAIL" && ! "$ADMIN_EMAIL" =~ $email_re ]]; then
-        printf '%bERROR:%b Invalid --email=%s (expected name@domain.tld; no spaces, ", $, `, ; or control characters)\n' \
+    # The address is checked with email_valid (the panel's own rule for the
+    # trial request, AB-2785) before anything is installed, so the install
+    # never runs to its end only for the trial to be refused. It still only
+    # ever reaches bolt-cli as one argument.
+    # get.adminbolt.com (WebInstaller install-script.sh, AB-2785) recognises
+    # the refusal by this ERROR line at the start of a line and by the
+    # "AdminBolt Staged Install" header not printed yet: keep both in step.
+    # AB-2785: an empty value (--email=, or --email without "=") is refused
+    # the same way: the caller asked for a trial, and an unset variable in a
+    # script must not install without it.
+    if ((EMAIL_GIVEN)) && ! email_valid "$ADMIN_EMAIL"; then
+        printf '%bERROR:%b Invalid --email=%s (expected name@domain.tld: no spaces, ", $, `, ; or control characters, no dot at the start or end of the name or two in a row, no hyphen at the start or end of a domain part)\n' \
             "$RED" "$NC" "$(shown_arg "$ADMIN_EMAIL")" >&2
         print_usage
         report_fail parse_arguments invalid_argument

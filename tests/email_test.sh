@@ -88,8 +88,19 @@ refused 'tab' $'a\tb@example.com'
 refused 'newline' $'a@example.com\ntouch pwned'
 refused 'control character' $'a\x01b@example.com'
 refused 'second @' 'a@b@example.com'
+# AB-2785: an empty address and --email without "=" are refused the same way.
+refused 'empty --email=' ''
+child bare_email '' 'stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
+main --no-telemetry --email a@example.com'
+eq "--email without \"=\": refused, exit 1, install not started" "1 yes no" \
+    "$RC $(grep -q 'Invalid --email' "$D/out" && echo yes || echo no) $(grep -q REACHED-STAGE1 "$D/out" && echo yes || echo no)"
+check "--email without \"=\": no install marker" test ! -e "$D/install-marker"
+child no_email '' 'stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
+main --no-telemetry'
+eq "no --email at all: install goes on, no refusal" "0 no yes" \
+    "$RC $(grep -q 'Invalid --email' "$D/out" && echo yes || echo no) $(grep -q REACHED-STAGE1 "$D/out" && echo yes || echo no)"
 parse shown $'x$(id)\e[31m@a.b'
-check "refusal says what is not allowed" grep -qF 'expected name@domain.tld; no spaces, ", $, `, ; or control characters' "$D/out"
+check "refusal says what is not allowed" grep -qF 'expected name@domain.tld: no spaces, ", $, `, ; or control characters, no dot at the start or end of the name or two in a row, no hyphen at the start or end of a domain part' "$D/out"
 check "refusal shows the value with control characters as '?'" grep -qF 'Invalid --email=x$(id)?[31m@a.b ' "$D/out"
 
 accepted() { # $1 label, $2 address
@@ -102,6 +113,27 @@ accepted 'apostrophe' "o'brien@example.com"
 accepted '& | and the other RFC characters' 'a!#%&*/=?^_{|}~-z@example.com'
 
 # ---------------------------------------------------------------------------
+echo "# AB-2785: the check agrees with the panel's trial request (FILTER_VALIDATE_EMAIL)"
+# ---------------------------------------------------------------------------
+# tests/email_cases.tsv: <1 accepted | 0 refused><TAB><address>, generated with
+# PHP's filter_var; the same table is in the AI hub's tests.
+CASES="$HERE/email_cases.tsv"
+check "the shared address table is there" test -s "$CASES"
+n=0
+while IFS=$'\t' read -r want addr; do
+    case "$want" in '#'*|'') continue ;; esac
+    n=$((n + 1))
+    child table "$addr" 'email_valid "$EMAIL" && echo VERDICT=1 || echo VERDICT=0'
+    eq "table: $(printf '%q' "$addr" | cut -c1-70)" "VERDICT=$want" "$(grep -o 'VERDICT=[01]' "$D/out")"
+done <"$CASES"
+check "the table has its cases" test "$n" -ge 40
+# Through the real main: an address the panel would refuse stops before Stage 1.
+for addr in '.a@example.com' 'a.@example.com' 'a..b@example.com' 'a@-example.com' 'a@example-.com' 'a@example.123'; do
+    refused "$addr (panel refuses)" "$addr"
+done
+accepted 'one-letter top-level domain (panel takes it)' 'a@example.c'
+
+# ---------------------------------------------------------------------------
 echo "# trial request: the address is one argument to bolt-cli, no eval"
 # ---------------------------------------------------------------------------
 # ADMIN_EMAIL is set directly, past the check: even an address the check
@@ -111,9 +143,9 @@ trial() { # $1 name, $2 address
 eval "orig_$(declare -f run_or_warn)"
 run_or_warn() { echo USED-RUN-OR-WARN; orig_run_or_warn "$@"; }
 ADMIN_EMAIL=$EMAIL
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK"'
+[ "$TRIAL_RESULT" = ok ] && echo ok=1 || echo ok=0'
 }
 for addr in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.com" 'x$(touch${IFS}pwned)@a.b' 'x`touch${IFS}pwned`@a.b' 'a;touch${IFS}pwned@a.b' "x'\$(touch\${IFS}pwned)'\"@a.b" 'a|touch${IFS}pwned&@a.b'; do
     trial trial "$addr"
@@ -121,17 +153,17 @@ for addr in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.com" 'x$(touc
     check "$addr: nothing executed" test ! -e "$D/pwned"
     eq "$addr: exactly two arguments" 2 "$(wc -l <"$D/fake/args" | tr -d " ")"
     check "$addr: not run through run_or_warn (eval)" bash -c '! grep -q USED-RUN-OR-WARN "$1"' _ "$D/out"
-    check "$addr: TRIAL_LICENCE_OK=1, completed" grep -q 'ok=1' "$D/out"
+    check "$addr: TRIAL_RESULT=ok, completed" grep -q 'ok=1' "$D/out"
 done
 trial trial_out 'a@example.com'
 check "same messages as before: step name and completed" bash -c 'grep -q "INFO:.*Request trial licence$" "$1" && grep -q "SUCCESS:.*Request trial licence completed" "$1"' _ "$D/out"
 child trial_refused 'a@example.com' 'set -e
 ADMIN_EMAIL=$EMAIL
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 echo 1 >"$FAKE_DIR/rc"
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK after"'
-eq "refused request: warning, TRIAL_LICENCE_OK=0, the script goes on under set -e" "0 yes yes" \
+[ "$TRIAL_RESULT" = failed ] && echo "ok=0 after" || echo "ok=1 after"'
+eq "refused request: warning, TRIAL_RESULT=failed, the script goes on under set -e" "0 yes yes" \
     "$RC $(grep -q 'WARNING:.*Request trial licence failed (continuing)' "$D/out" && echo yes || echo no) $(grep -q 'ok=0 after' "$D/out" && echo yes || echo no)"
 
 echo
