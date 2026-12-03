@@ -206,6 +206,10 @@ decide() { # $@ = installed packages; prints SKIP_DATABASE and the reason
 }
 eq "new box: database installed" "skip=0 reason=" "$(decide)"
 eq "a server answers mysqladmin ping" "skip=1 reason=a database server answers (mysqladmin ping)" "$(PING=1 decide)"
+# DEVELOPMENT-RULES section 2:
+# the probe reads no option file and goes to the server's own socket.
+at decide
+eq "the ping reads no option file" "--no-defaults --socket=/var/lib/mysql/mysql.sock --connect-timeout=5 ping" "$(head -n 1 "$D/fake/mysqladmin.log")"
 eq "cl-MySQL80 under Governor (CloudLinux)" "skip=1 reason=cl-MySQL80-server-8.0.46-1.el9.x86_64 is installed" "$(decide cl-MySQL80-server governor-mysql)"
 eq "cl-MariaDB" "skip=1 reason=cl-MariaDB106-server-8.0.46-1.el9.x86_64 is installed" "$(decide cl-MariaDB106-server)"
 eq "mysql-server" "skip=1 reason=mysql-server is installed" "$(decide mysql-server)"
