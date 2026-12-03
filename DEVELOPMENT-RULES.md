@@ -174,10 +174,3 @@ word.
 - `tests/` covers the new behaviour, a new test file has its step in
   `.github/workflows/ci.yml` (section 1), `shellcheck` passes, and the pull
   request merges cleanly with `dev`.
-
-## Known places that still break these rules
-
-Fix them when you work in that area; do not copy them.
-
-- `database_server_found()` runs `mysqladmin ping` (`mariadb-admin ping`
-  only when mysqladmin is missing) without `--no-defaults` (section 2).

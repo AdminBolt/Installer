@@ -3624,9 +3624,9 @@ install_mysql_engine() {
         # A data directory kept from an earlier install where root already
         # has a password (Access denied, ERROR 1045): root is not open, so
         # mysqld is not stopped. Only for a data directory that was there
-        # before the package; on a new one nobody
-        # but root could reach the first start, so it is no kept password
-        # and mysqld is stopped. Any other error (mysqld gone) stops it too.
+        # before the package; on a new one nobody but root could reach the
+        # first start, so it is no kept password and mysqld is stopped. Any
+        # other error (mysqld gone) stops it too.
         if ((datadir_kept)) && MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
             # Not open: mysqld goes on with its own settings, as before the
             # private first start, and is not enabled.
