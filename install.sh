@@ -54,7 +54,7 @@ readonly DEFAULT_MARIADB_SERIES="11.4"
 # installer run never replaces one.
 SKIP_DATABASE=0
 SKIP_APACHE=0
-# AB-2339: --database=<mariadb|mysql8.0|mysql8.4>; not given = mariadb.
+# --database=<mariadb|mysql8.0|mysql8.4>; not given = mariadb.
 DATABASE_ENGINE=""
 # Set when --database= is on the command line, so an empty value is refused
 # instead of being taken as the default.
@@ -852,7 +852,7 @@ report_on_exit() {
     local rc=$?
     trap '' PIPE INT TERM HUP
     set +e
-    # AB-2339: never leave a new mysqld with root's empty password behind,
+    # Never leave a new mysqld with root's empty password behind,
     # nor a marker for a server that was never installed.
     mysql_engine_close_open_root 2>&1
     mysql_engine_leave_first_start 2>&1
@@ -1716,14 +1716,14 @@ stage_prerequisites() {
     probe_external_repositories
     # AB-2331: decided before anything is installed, and said once.
     database_skip_decide
-    # AB-2339: --database=mysql* installs a new server; it never goes over
+    # --database=mysql* installs a new server; it never goes over
     # one that is there (that is --skip-database's job, keeping it).
     if [[ "$DATABASE_ENGINE" == mysql* ]] && ((SKIP_DATABASE)); then
         print_error "--database=${DATABASE_ENGINE} installs a new MySQL server, but this server already has a database server (${DATABASE_SKIP_REASON}). Run the installer without --database to keep that server."
         report_fail check_commands invalid_argument
         exit 1
     fi
-    # AB-2339 QA F1: a MySQL install dnf cannot run stops here, before any
+    # A MySQL install dnf cannot run stops here, before any
     # package is installed.
     if [[ "$DATABASE_ENGINE" == mysql* ]]; then
         mysql_engine_precheck
@@ -3091,12 +3091,11 @@ stage_configuration() {
             echo -e "${YELLOW}WARNING:${NC} the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database"
         fi
     elif [[ "$DATABASE_ENGINE" == mysql* ]]; then
-        # AB-2339: MySQL instead of MariaDB. From here on it is a server the
+        # MySQL instead of MariaDB. From here on it is a server the
         # panel did not install, as on a converted server: no MariaDB step.
         install_mysql_engine
         # The login this install just wrote: bolt-agent without it has no
-        # database at all, so it is a failed step, not a warning (review
-        # should-fix 4).
+        # database at all, so it is a failed step, not a warning.
         if ! agent_db_credentials_from_my_cnf; then
             FAILED_STEPS+=("bolt-agent database login: ${AGENT_CONF} was not updated with the login in ${ROOT_MY_CNF}; set [dbservers.mariadb] user= and password= there")
         fi
@@ -3104,7 +3103,7 @@ stage_configuration() {
         # rather than at the next nightly refresh: until then it takes the
         # server for MariaDB, and on MySQL 8.4 a Connect Database would send
         # default_authentication_plugin, which 8.4 refuses. Tried twice, and
-        # a second failure is listed with the command (review should-fix 5).
+        # a second failure is listed with the command.
         if ! database_server_refresh; then
             FAILED_STEPS+=("Database server refresh: the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database")
         fi
@@ -3452,7 +3451,7 @@ install_pinned_extra_packages() {
 # Governor on CloudLinux, a cPanel server being converted) and start MariaDB
 # on its data directory.
 
-# AB-2339: MySQL instead of MariaDB, from the distribution's AppStream: 8.0
+# MySQL instead of MariaDB, from the distribution's AppStream: 8.0
 # is the plain mysql-server package, 8.4 the mysql:8.4 module stream. The
 # server is started, root gets a random password (the package initialises it
 # with none, on the socket), and the login goes to ROOT_MY_CNF, where the
@@ -3476,7 +3475,7 @@ MYSQL_LOGIN_TMP=""
 # (lost+found of a file system of its own aside) runs on a data directory
 # kept from an earlier install.
 MYSQL_DATADIR="/var/lib/mysql"
-# The first start of a new server (AB-2339 code review round 5): root has
+# The first start of a new server: root has
 # no password until the installer sets it, so mysqld then takes no network
 # connection and no X protocol, and its only socket is in a 0700 directory
 # of the mysql user, which root alone can reach. No local user can sign in
@@ -3501,8 +3500,8 @@ MYSQL_FIRST_START_END_MARKER="/root/.adminbolt-mysql-first-start-ending"
 # a kept data directory has its own. Only then may the first start end.
 MYSQL_ROOT_SAFE=0
 MYSQL_ROOT_SET=0
-# mysql-server and the provider of the /etc/my.cnf it requires, by name
-# (AB-2339 QA F1): on CloudLinux 9 the provider dnf picks for 8.4 is
+# mysql-server and the provider of the /etc/my.cnf it requires, by name:
+# on CloudLinux 9 the provider dnf picks for 8.4 is
 # cl-MariaDB100-libs, whose files conflict with mysql-common and
 # mysql-errmsg, so the 8.4 install failed on every run. 8.0 there resolves
 # to mariadb-connector-c-config by itself.
@@ -3517,7 +3516,7 @@ mysql_engine_module() {
     dnf -y -q module enable mysql:8.4
 }
 
-# Stage 1 (AB-2339 QA F1): dnf's test of the MySQL install, before any
+# Stage 1: dnf's test of the MySQL install, before any
 # package is installed. A transaction dnf cannot run (a file conflict, a
 # package no repository has) stopped the install only in Stage 3, after the
 # Bolt packages. The test installs nothing, and the module stream is reset
@@ -3548,7 +3547,7 @@ mysql_engine_refused() {
 install_mysql_engine() {
     local version="${DATABASE_ENGINE#mysql}" password waited=0 running login sock datadir_kept=0
     # Reported under the database server's step id (mariadb): the install
-    # report knows a fixed set of steps (AB-2067).
+    # report knows a fixed set of steps.
     report_step_start mariadb
     print_info "MySQL ${version} (--database=${DATABASE_ENGINE})"
     if ! mysql_engine_module; then
@@ -3567,7 +3566,7 @@ install_mysql_engine() {
     # a package scriptlet would be a private one.
     sock="${MYSQL_FIRST_START_DIR}/mysql.sock"
     if ! { mkdir -p "${MYSQL_FIRST_START_CNF%/*}" &&
-        printf '# AdminBolt installer (AB-2339): the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nloose-mysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
+        printf '# AdminBolt installer: the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nloose-mysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
         mysql_engine_failed "the settings of the first start could not be written (${MYSQL_FIRST_START_CNF})"
     fi
     MYSQL_FIRST_START=1
@@ -3625,7 +3624,7 @@ install_mysql_engine() {
         # A data directory kept from an earlier install where root already
         # has a password (Access denied, ERROR 1045): root is not open, so
         # mysqld is not stopped. Only for a data directory that was there
-        # before the package (Stachu's round 5 note); on a new one nobody
+        # before the package; on a new one nobody
         # but root could reach the first start, so it is no kept password
         # and mysqld is stopped. Any other error (mysqld gone) stops it too.
         if ((datadir_kept)) && MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
@@ -3684,8 +3683,8 @@ mysql_engine_failed() {
 
 # The marker stands for a MySQL server this run installed whose root may
 # have no password. When the package install left no mysql-server behind,
-# there is no such server, and the marker would only mislead (AB-2339 QA
-# F2). A package that is installed keeps it, also when mysqld never started:
+# there is no such server, and the marker would only mislead.
+# A package that is installed keeps it, also when mysqld never started:
 # its first start would create root without a password.
 mysql_engine_drop_unused_marker() {
     ((MYSQL_MARKER_WRITTEN)) || return 0
@@ -3829,7 +3828,7 @@ mysql_engine_close_open_root() {
 mysql_engine_socket() {
     local s
     local defaults=()
-    # The server's own files only, not root's ~/.my.cnf (gate L5).
+    # The server's own files only, not root's ~/.my.cnf.
     [[ -f /etc/my.cnf ]] && defaults=(--defaults-file=/etc/my.cnf)
     s=$(my_print_defaults "${defaults[@]}" mysqld 2>/dev/null | sed -n 's/^--socket=//p' | tail -n 1)
     echo "${s:-/var/lib/mysql/mysql.sock}"
@@ -3906,7 +3905,7 @@ database_skip_decide() {
     # A MySQL server an earlier --database run started and left with root's
     # empty password is never kept or finished over.
     if [[ -e "$MYSQL_ROOT_OPEN_MARKER" ]]; then
-        # Also while the data directory stays (gate L3): its root has no
+        # Also while the data directory stays: its root has no
         # password, and any MySQL server installed over it starts that way.
         if database_server_found >/dev/null || mysql_engine_datadir_used; then
             print_error "An earlier run of this installer started a MySQL server here and stopped before root had a password (${MYSQL_ROOT_OPEN_MARKER}). $(mysql_engine_remove_advice)"
@@ -3915,10 +3914,10 @@ database_skip_decide() {
         fi
         # Nothing of it is left but the marker and, after a kill during the
         # package install, the first start's settings: no server reads them
-        # any more (re-review M1).
+        # any more.
         rm -f "$MYSQL_ROOT_OPEN_MARKER"
         # Not while a package install runs: another installer run may have
-        # just written them for its own first start (re-review 2, L2).
+        # just written them for its own first start.
         if ! pgrep -x dnf >/dev/null 2>&1; then
             rm -f "$MYSQL_FIRST_START_CNF"
             rm -rf "$MYSQL_FIRST_START_DIR"
@@ -3981,7 +3980,7 @@ ini_value() {
 # bolt-migrate does it after the install, and written the same way (quoted),
 # so its later sync finds the same values. The file is rewritten in place:
 # the agent watches it and reloads it, as after the MariaDB step. Fails when
-# bolt-agent was not given the login (AB-2339 review should-fix 4); a login
+# bolt-agent was not given the login; a login
 # it already has is no failure.
 agent_db_credentials_from_my_cnf() {
     local user="" pass="" v cur_user cur_pass tmp
@@ -4230,7 +4229,7 @@ main() {
         esac
     fi
 
-    # AB-2339: the database engine of a new server. An empty --database= is
+    # The database engine of a new server. An empty --database= is
     # refused like any other value it does not know.
     if ((DATABASE_GIVEN)); then
         case "$DATABASE_ENGINE" in

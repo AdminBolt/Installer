@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Tests for AB-2339 in install.sh: --database=<mariadb|mysql8.0|mysql8.4>,
+# Tests for install.sh --database=<mariadb|mysql8.0|mysql8.4>,
 # MySQL from AppStream instead of MariaDB. No network, no root: rpm, dnf,
 # systemctl, mysql, mysqladmin and bolt-cli are fakes on PATH, and install.sh
 # is loaded with ADMINBOLT_INSTALL_SOURCE_ONLY=1 so the install never runs.
@@ -70,7 +70,7 @@ exit 1
 EOF
 cp "$T/bin/mysqladmin" "$T/bin/mariadb-admin"
 # dnf_test_fails present = the transaction test fails, as with the file
-# conflict on CloudLinux 9 (QA F1). An install that is not a test puts
+# conflict on CloudLinux 9. An install that is not a test puts
 # mysql-server into the rpm list, as the real one does.
 cat >"$T/bin/dnf" <<'EOF'
 #!/usr/bin/env bash
@@ -237,7 +237,7 @@ mysql_install mysql8.4 8.4.3
 has "8.4: finished" "DONE skip=1 reason=MySQL 8.4 installed by --database=mysql8.4" "$(out)"
 has "8.4: the module stream is enabled" "-y -q module enable mysql:8.4" "$(cat "$D/fake/dnf.log")"
 has "8.4: mysql-server installed" "-y install mysql-server" "$(cat "$D/fake/dnf.log")"
-has "8.4: with the distribution's /etc/my.cnf (QA F1)" "-y install mysql-server mariadb-connector-c-config" "$(cat "$D/fake/dnf.log")"
+has "8.4: with the distribution's /etc/my.cnf" "-y install mysql-server mariadb-connector-c-config" "$(cat "$D/fake/dnf.log")"
 has "8.4: mysqld started" "start mysqld" "$(cat "$D/fake/systemctl.log")"
 has "8.4: mysqld enabled" "enable mysqld" "$(cat "$D/fake/systemctl.log")"
 hasnt "8.4: never enabled with --now (before root's password)" "enable --now mysqld" "$(cat "$D/fake/systemctl.log")"
@@ -278,7 +278,7 @@ run
 eq "a server that never answers stops the install" "1" "$RC"
 has "says it did not answer" "mysqld did not answer within 2 seconds" "$(out)"
 
-# Code review blocker (AB-2339 CR): mysqld must never be left running with
+# mysqld must never be left running with
 # root's empty password, on any way out of the install.
 stopped() { grep -qxF "disable --now mysqld" "$D/fake/systemctl.log" 2>/dev/null; }
 altered() { grep -q "^STDIN: ALTER USER 'root'@'localhost'" "$D/fake/mysql.log" 2>/dev/null; }
@@ -333,7 +333,7 @@ hasnt "marker and mysql-server: the server is not kept" "DECIDED" "$(out)"
 decide ""
 has "marker, server removed: the run goes on" "DECIDED skip=0" "$(out)"
 [[ ! -e "$D/root-open-marker" ]] && ok "marker, server removed: the marker is cleared" || nok "marker, server removed: the marker is cleared"
-# Re-review M1: a kill during the package install left the first start's
+# A kill during the package install left the first start's
 # settings too; with nothing else left they go with the marker.
 child decidecnf "report_fail() { echo \"FAIL \$*\"; }
 database_skip_decide
@@ -374,7 +374,7 @@ mkdir -p "$D/datadir/mysql"; touch "$D/datadir/ibdata1"
 run
 eq "kept data directory: the install stops" "1" "$RC"
 has "kept data directory: says why" "root already has a password on this server's data directory" "$(out)"
-has "kept data directory: says how to keep it (re-review M2)" "To keep that server: put its root login into" "$(out)"
+has "kept data directory: says how to keep it" "To keep that server: put its root login into" "$(out)"
 has "kept data directory: says how to remove it" "systemctl disable --now mysqld, dnf -y remove mysql-server" "$(out)"
 stopped && nok "kept data directory: mysqld is not stopped" || ok "kept data directory: mysqld is not stopped"
 [[ ! -e "$D/root-open-marker" ]] && ok "kept data directory: no root-open marker" || nok "kept data directory: no root-open marker"
@@ -392,7 +392,7 @@ stopped && ok "mysqld gone before the ALTER: mysqld is stopped and disabled" || 
 [[ -e "$D/root-open-marker" ]] && ok "mysqld gone before the ALTER: the root-open marker stays" || nok "mysqld gone before the ALTER: the root-open marker stays"
 
 # A failed package install that left no mysql-server: no server was
-# installed, so no marker is left behind (QA F2). One that left the package
+# installed, so no marker is left behind. One that left the package
 # installed (a failed scriptlet) keeps it: the next run refuses that server.
 child mysqlpkg "$STUBS
 DATABASE_ENGINE=mysql8.0
@@ -465,7 +465,7 @@ grep -qxF "restart mysqld" "$D/fake/systemctl.log" && nok "cut off while waiting
 mysql_install mysql8.0 8.0.46
 has "8.0: the mysql module is reset" "-y -q module reset mysql" "$(cat "$D/fake/dnf.log")"
 
-# Code review round 5 (Stachu, pre-push review M1): root of a new data
+# Root of a new data
 # directory has no password until the installer sets it. The first start
 # takes no network connection, no X protocol, and its socket is in a 0700
 # directory of the mysql user: no local user reaches root in that window.
@@ -584,7 +584,7 @@ eq "marker and a data directory left: the next run is refused" "1" "$RC"
 [[ -e "$D/root-open-marker" ]] && ok "marker and a data directory left: the marker stays" || nok "marker and a data directory left: the marker stays"
 [[ -e "$D/first-start.cnf" ]] && ok "marker and a data directory left: the first start's settings stay" || nok "marker and a data directory left: the first start's settings stay"
 
-# QA round 4 F1: a TERM while the installer enables mysqld left it running on
+# A TERM while the installer enables mysqld left it running on
 # the first start's private socket, its settings already removed, because the
 # EXIT trap took the first start for ended. It is ended only once mysqld was
 # restarted, so the trap does all of it again.
@@ -723,7 +723,7 @@ for bad in "$D/elsewhere" "$D/my.cnf.new.Ab12Cd/../elsewhere" "$D/my.cnf.new.lin
 done
 
 # ---------------------------------------------------------------------------
-echo "# Stage 1: dnf's test of the MySQL install (QA F1)"
+echo "# Stage 1: dnf's test of the MySQL install"
 # ---------------------------------------------------------------------------
 precheck() { # $1 engine, $2 "fail" for a transaction test that fails
     child precheck "$STUBS
@@ -779,7 +779,7 @@ has "the panel reads the database server" "refresh-database-server" "$log"
 pw=$(sed -n 's/^password="\([0-9a-f]*\)"$/\1/p' "$D/my.cnf")
 has "the agent gets root's new login" "password=\"${pw}\"" "$(cat "$D/agent.conf")"
 
-# Review should-fix 4 and 5: a bolt-agent login that was not written, and a
+# A bolt-agent login that was not written, and a
 # refresh that failed twice, are listed as failed steps; one failed refresh
 # is tried again.
 stage3() { # $1 agent.conf present (1/0), $2 refresh failures
