@@ -576,9 +576,10 @@ eq "agent connection: agent_panel_connect_failed" "agent_panel_connect agent_pan
 child trial '
 report_init
 report_stage_begin configuration
-ADMIN_EMAIL=a@b.cd; TRIAL_LICENCE_OK=0
-run_or_warn "false && TRIAL_LICENCE_OK=1" "Request trial licence"
-if [[ "${TRIAL_LICENCE_OK}" -eq 1 ]]; then report_trial_licence ok; else report_trial_licence failed; fi
+ADMIN_EMAIL=a@b.cd; TRIAL_RESULT=""
+bolt-cli() { echo "Error getting free license key: refused"; return 1; }
+request_trial_licence
+report_trial_licence "$TRIAL_RESULT"
 report_stage_end
 report_readiness_check
 exit 0'
@@ -727,6 +728,10 @@ chan_child spacechannel "'--channel= direct'"
 eq "--channel with a space: one warning, direct, install goes on" "0 continued direct 1" "$CHAN_OUT"
 chan_child goodchannel '--channel=web-installer'
 eq "known --channel: no warning, kept" "0 continued web-installer 0" "$CHAN_OUT"
+# AB-2785: the channel of installs an AI assistant runs (get.adminbolt.com/install.sh
+# passes --channel=ai-assistant on).
+chan_child aichannel '--channel=ai-assistant'
+eq "--channel=ai-assistant: no warning, kept" "0 continued ai-assistant 0" "$CHAN_OUT"
 chan_child ctlchannel "\$'--channel=bo\\e[31mgus\\ttab\\\\n'"
 eq "--channel with control characters: one warning, direct, install goes on" "0 continued direct 1" "$CHAN_OUT"
 check "control characters shown as '?', backslash as typed" grep -qF 'unknown --channel=bo?[31mgus?tab\n,' "$CHILD_DIR/out"
@@ -1411,18 +1416,56 @@ for good in 'first.last+tag@mail-1.example.co.uk' "o'brien@example.ie" 'jan&co@e
     child email_ok 'main "--email=$(cat "'"$T"'/email.arg")" --source=nope'
     eq "valid --email=$good passes the check (stops later, at --source)" "1 no" "$CHILD_RC $(grep -q 'Invalid --email' "$CHILD_DIR/out" && echo yes || echo no)"
 done
+# AB-2785 (QA): the report tells the panel's trial outcomes apart by
+# bolt-cli's line (it exits 0 for all but a failure).
+trial_case() { # $1 label, $2 bolt-cli exit code, $3 bolt-cli output, $4 expected report value, $5 expected end NOTE (grep -E, or "-" for none)
+    printf '%s' "$3" >"$T/trial.out"
+    # A child of its own per case: event reads the last install_finished of the child's spool.
+    new_child "trial_outcome_${1//[^a-z]/_}" '
+report_init
+report_stage_begin configuration
+bolt-cli() { cat "'"$T"'/trial.out"; return '"$2"'; }
+ADMIN_EMAIL=a@example.com
+TRIAL_RESULT=""
+request_trial_licence
+report_trial_licence "$TRIAL_RESULT"
+echo "result=$TRIAL_RESULT"
+report_stage_end
+report_readiness_check
+exit 0'
+    run_child
+    eq "trial outcome $1: report value" "$4" "$(field "$(event install_finished)" .trial_licence)"
+    eq "trial outcome $1: TRIAL_RESULT" "result=$4" "$(grep -o 'result=[a-z]*' "$CHILD_DIR/out")"
+    check "trial outcome $1: bolt-cli's line is shown" grep -qF "$(head -n1 "$T/trial.out")" "$CHILD_DIR/out"
+}
+trial_case "activated" 0 $'Trial license activated for 24 hours.\nCheck your inbox: clicking the confirmation link in the e-mail extends the trial to the full period.' ok
+trial_case "waiting for confirmation" 0 $'Trial created, waiting for e-mail confirmation.\nClick the confirmation link sent to a***@example.com, then activate the trial on the License page.' pending
+trial_case "full licence" 0 'License activated.' full
+trial_case "already licensed" 0 'A license is already configured; skipping trial request.' licensed
+trial_case "refused" 1 'Error getting free license key: refused' failed
+trial_case "older panel, other line" 0 'Done.' ok
+# The end NOTE says what the outcome means.
+for c in 'pending|Trial licence created but not active yet' 'licensed|This server already has a licence, so no trial licence was requested' 'failed|Trial licence not issued' 'ok|-' 'full|-'; do
+    child trial_note "ADMIN_EMAIL=a@example.com; TRIAL_RESULT=${c%%|*}; CRITICAL_FAILED=0; print_trial_note; exit 0"
+    if [[ "${c#*|}" == - ]]; then
+        check "end note for ${c%%|*}: none" bash -c '! grep -q NOTE "$1"' _ "$CHILD_DIR/out"
+    else
+        check "end note for ${c%%|*}" grep -qF "${c#*|}" "$CHILD_DIR/out"
+    fi
+done
+
 # The trial licence request gets the address as one argument, whatever it holds.
 for addr in "o'brien@example.ie" 'jan&co@example.com' 'a`touch${IFS}pwned`b@example.com' 'a$(touch${IFS}pwned)b@example.com' 'a|touch${IFS}pwned@example.com' "x'\$(touch\${IFS}pwned)'@example.com"; do
     printf '%s\n' "$addr" >"$T/email.arg"
     new_child trial_quoted '
 bolt-cli() { printf "%s\n" "$@" >"$FAKE_DIR/trial.args"; }
 ADMIN_EMAIL=$(cat "'"$T"'/email.arg")
-TRIAL_LICENCE_OK=0
+TRIAL_RESULT=""
 request_trial_licence
-echo "ok=$TRIAL_LICENCE_OK"
+echo "result=$TRIAL_RESULT"
 exit 0'
     run_child
-    eq "trial request, $addr: one argument, the address as given" "request-trial-license|--email=$addr|ok=1" "$(paste -sd'|' "$CHILD_DIR/fake/trial.args")|$(grep -o 'ok=[01]' "$CHILD_DIR/out")"
+    eq "trial request, $addr: one argument, the address as given" "request-trial-license|--email=$addr|result=ok" "$(paste -sd'|' "$CHILD_DIR/fake/trial.args")|$(grep -o 'result=[a-z]*' "$CHILD_DIR/out")"
     check "trial request, $addr: nothing executed" test ! -e "$CHILD_DIR/pwned"
 done
 
@@ -1463,7 +1506,7 @@ convert_child conv_flag 'CPANEL_CONVERSION=1; CPANEL_BINARY="$PWD/cpanel"; REPOR
 st=$(event install_started); fin=$(event install_finished)
 eq "conversion (--channel=convert): channel convert" convert "$(field "$st" .channel)"
 eq "conversion: succeeded, no failed step, no reason, exit 0" "succeeded   0" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason) $(field "$fin" .exit_code)"
-eq "conversion: the steps cPanel owns are cutover_steps" powerdns,postfix,dovecot,postfix_profiles "$(field "$fin" .cutover_steps)"
+eq "conversion: the steps cPanel owns are cutover_steps" powerdns,postfix,dovecot,postfix_profiles,dovecot_profiles "$(field "$fin" .cutover_steps)"
 eq "conversion: no failed optional step" "" "$(field "$fin" .failed_optional_steps)"
 eq "conversion: no failed required step (readiness included)" "" "$(field "$fin" .failed_required_steps)"
 eq "conversion: stages ok, readiness ok" "prerequisites:ok packages:ok configuration:ok readiness:ok" "$(spool_events | jq -r 'select(.type=="stage_finished") | "\(.stage):\(.result)"' | tr '\n' ' ' | sed 's/ $//')"
@@ -1473,7 +1516,7 @@ eq "readiness asks bolt-agent, bolt-nginx, bolt-php and the database, not Postfi
 convert_child conv_nginx 'CPANEL_CONVERSION=1; CPANEL_BINARY="$PWD/cpanel"; REPORT_CHANNEL_ARG=convert; REPORT_CHANNEL_GIVEN=1' "" bolt-nginx
 fin=$(event install_finished)
 eq "conversion, bolt-nginx down: readiness failed" "failed readiness readiness_check_failed" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason)"
-eq "conversion, bolt-nginx down: cutover steps still listed apart" powerdns,postfix,dovecot,postfix_profiles "$(field "$fin" .cutover_steps)"
+eq "conversion, bolt-nginx down: cutover steps still listed apart" powerdns,postfix,dovecot,postfix_profiles,dovecot_profiles "$(field "$fin" .cutover_steps)"
 eq "conversion, bolt-nginx down: channel convert" convert "$(field "$(event install_started)" .channel)"
 
 convert_child conv_panel_down 'CPANEL_CONVERSION=1; CPANEL_BINARY="$PWD/cpanel"; REPORT_CHANNEL_ARG=convert; REPORT_CHANNEL_GIVEN=1; echo 000 >"$FAKE_DIR/panel_code"'
@@ -1497,7 +1540,7 @@ eq "conversion, Redis fails as well: only Redis is a failed required step" redis
 # bolt-migrate passes): reported as convert unless the caller names a channel.
 convert_child conv_skip 'SKIP_APACHE=1; CPANEL_BINARY="$PWD/cpanel"'
 eq "cPanel + --skip-apache, no --channel: channel convert" convert "$(field "$(event install_started)" .channel)"
-eq "cPanel + --skip-apache: cutover steps, succeeded" "succeeded powerdns,postfix,dovecot,postfix_profiles" "$(field "$(event install_finished)" .result) $(field "$(event install_finished)" .cutover_steps)"
+eq "cPanel + --skip-apache: cutover steps, succeeded" "succeeded powerdns,postfix,dovecot,postfix_profiles,dovecot_profiles" "$(field "$(event install_finished)" .result) $(field "$(event install_finished)" .cutover_steps)"
 convert_child conv_named 'SKIP_APACHE=1; CPANEL_BINARY="$PWD/cpanel"; REPORT_CHANNEL_ARG=test; REPORT_CHANNEL_GIVEN=1'
 eq "a conversion keeps a channel the caller names" test "$(field "$(event install_started)" .channel)"
 convert_child conv_typo 'SKIP_APACHE=1; CPANEL_BINARY="$PWD/cpanel"; REPORT_CHANNEL_ARG=tset; REPORT_CHANNEL_GIVEN=1'
@@ -1513,11 +1556,14 @@ fin=$(event install_finished)
 eq "only PowerDNS and Postfix left to the cutover: Dovecot still checked" "is-active bolt-agent bolt-nginx bolt-php dovecot mariadb mysqld mysql" "$(grep '^is-active' "$CHILD_DIR/fake/systemctl.log")"
 eq "only PowerDNS and Postfix left to the cutover, Dovecot down: readiness failed" "failed readiness readiness_check_failed" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason)"
 eq "only PowerDNS and Postfix left to the cutover: cutover_steps without Dovecot" powerdns,postfix,postfix_profiles "$(field "$fin" .cutover_steps)"
-# A profile step left to the cutover does not take its service out of the check.
+# AB-2618: while cpanel-exim is there, Postfix and its profiles are not run
+# at all (they used to be run and fail first), even where the install of
+# Postfix would go through: both are left to the cutover, and Postfix is
+# not in the readiness check.
 convert_child conv_prof 'CPANEL_CONVERSION=1; CPANEL_BINARY="$PWD/cpanel"; REPORT_CHANNEL_ARG=convert; REPORT_CHANNEL_GIVEN=1; POSTFIX_CMD=true'
 fin=$(event install_finished)
-eq "Postfix installed, its profiles left to the cutover: Postfix still checked" "is-active bolt-agent bolt-nginx bolt-php postfix mariadb mysqld mysql" "$(grep '^is-active' "$CHILD_DIR/fake/systemctl.log")"
-eq "Postfix installed but down, its profiles left to the cutover: readiness failed" "failed readiness powerdns,dovecot,postfix_profiles" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .cutover_steps)"
+eq "cpanel-exim owns Postfix: Postfix not checked" "is-active bolt-agent bolt-nginx bolt-php mariadb mysqld mysql" "$(grep '^is-active' "$CHILD_DIR/fake/systemctl.log")"
+eq "cpanel-exim owns Postfix: Postfix and its profiles left to the cutover, succeeded" "succeeded  powerdns,postfix,dovecot,postfix_profiles,dovecot_profiles" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .cutover_steps)"
 
 # No cPanel package, or no conversion: a failure stays a failure (AB-1379),
 # and the field is not sent.
@@ -1539,7 +1585,7 @@ eq "--channel=convert is known: no warning, reported as convert" "0 convert 0" "
 child conv_main_old "CPANEL_BINARY=\"\$PWD/cpanel\"; : >\"\$PWD/cpanel\"; stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
 main --auto-upgrade=1 --skip-database --skip-apache"
 eq "a released bolt-migrate's arguments on cPanel: reported as convert" convert "$(field "$(event install_started)" .channel)"
-check "--help lists convert among the channels" grep -q 'azure, convert); default direct' <<<"$( { cat "$INSTALL_SH"; } | PATH="$FAKEPATH" "$BASH" -s -- --help 2>&1)"
+check "--help lists convert and ai-assistant among the channels" grep -q 'azure, convert, ai-assistant); default direct' <<<"$( { cat "$INSTALL_SH"; } | PATH="$FAKEPATH" "$BASH" -s -- --help 2>&1)"
 
 # ---------------------------------------------------------------------------
 echo "# every event of every run above against the KONTRAKT field rules"
@@ -1554,7 +1600,7 @@ def common: (keys - ["schema","install_id","event_id","type","sent_at"]) as $res
 common and (
   if .type == "install_started" then
     (keys | sort) == (["schema","install_id","event_id","type","sent_at","channel","platform","installer_rev","os_name","os_version","arch","requested_version","source","telemetry_notice"] | sort)
-    and (.channel | IN("direct","get-script","web-installer","vultr","akamai","node","image-build","test","hostinger","digitalocean","aws","azure","convert"))
+    and (.channel | IN("direct","get-script","web-installer","vultr","akamai","node","image-build","test","hostinger","digitalocean","aws","azure","convert","ai-assistant"))
     and (.platform | IN("hetzner","vultr","akamai","digitalocean","aws","azure","gcp","ovh","contabo","kvm","vmware","other","unknown"))
     and (.installer_rev | re("^[0-9a-f]{64}$")) and (.os_name | re("^[a-z0-9._-]{1,32}$")) and (.os_version | re("^[0-9A-Za-z._-]{1,16}$"))
     and (.arch | IN("x86_64","aarch64","other")) and (.requested_version | re("^[0-9A-Za-z.+~_-]{0,40}$"))
@@ -1573,7 +1619,7 @@ common and (
     and (.exit_code | int(0; 255)) and (.signal | IN("INT","TERM","HUP",""))
     and (.failed_optional_steps | steps) and (.failed_required_steps | steps)
     and (.panel_version | re("^[0-9A-Za-z.+~_-]{0,40}$")) and (.agent_version | re("^[0-9A-Za-z.+~_-]{0,40}$"))
-    and (.trial_licence | IN("ok","failed","skipped","")) and (.duration_s | int(0; 86400))
+    and (.trial_licence | IN("ok","pending","full","licensed","failed","skipped","")) and (.duration_s | int(0; 86400))
   else false end)'
 all_files=$(find "$T" \( -path '*/events/*.json' -o -path '*/fake/req/*' \) -type f)
 total=$(printf '%s\n' "$all_files" | grep -c .)
