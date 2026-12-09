@@ -1,0 +1,148 @@
+name: publish-latest
+
+# get.adminbolt.com/install.sh and bolt-migrate download install.sh from the
+# `latest` branch, so `latest` is what every new server runs. This workflow
+# moves `latest` to the pushed `main` commit, but only after CI and
+# shellcheck have passed on that same commit. The move is fast-forward only.
+# Before it reports success or moves anything, the job checks that the
+# commit is still in the history of the current `main` and that `latest`
+# holds nothing `main` lacks; if either check fails, the job fails and a
+# person decides.
+# Runs are not serialised: an older run that finishes after a newer one has
+# already moved `latest` past its commit ends as a success with nothing to do.
+# GitHub may refuse the built-in token's update when the commits being
+# published change files under .github/workflows/; if it does, the run fails
+# and a maintainer fast-forwards `latest` to the checked commit by hand once.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  shellcheck:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/shellcheck.yml
+
+  publish:
+    needs: [ci, shellcheck]
+    if: github.repository == 'AdminBolt/Installer' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fast-forward latest to this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          ref="repos/${GITHUB_REPOSITORY}/git/refs/heads/latest"
+          manual="gh api -X PATCH $ref -f sha=$SHA -F force=false"
+
+          # Prints GitHub's compare status for base...head. "ahead" or
+          # "identical" means head's history contains base.
+          compare_status() {
+            gh api "repos/${GITHUB_REPOSITORY}/compare/$1...$2" --jq .status
+          }
+
+          # Exits the job with an error unless $SHA is still in the history
+          # of the current main and latest (at $1) holds nothing main lacks.
+          # Runs before every success and before the update, so a commit
+          # removed from main is never published and a latest that went its
+          # own way is never reported as fine.
+          require_on_main() {
+            local cur="$1" status
+            if ! status=$(compare_status "$SHA" main); then
+              echo "::error::Could not compare $SHA with main. Not moving latest."
+              exit 1
+            fi
+            case "$status" in
+              ahead|identical) ;;
+              *)
+                echo "::error::$SHA is no longer in the history of main (compare status: $status); main was rewritten after this run started. Not moving latest."
+                exit 1
+                ;;
+            esac
+            if ! status=$(compare_status "$cur" main); then
+              echo "::error::Could not compare latest ($cur) with main. Not moving latest."
+              exit 1
+            fi
+            case "$status" in
+              ahead|identical) ;;
+              *)
+                echo "::error::latest ($cur) has commits that are not in main (compare status: $status). Not moving latest; reconcile latest with main by hand (for example a pull request from latest into main that changes no files, merged with a merge commit, not squashed or rebased, so main's history contains latest)."
+                exit 1
+                ;;
+            esac
+          }
+
+          # Succeeds only when GitHub confirms that latest, as read at $1,
+          # already contains $SHA (an overlapping newer run got there
+          # first). A failed compare call never counts as success.
+          latest_contains_sha() {
+            local cur="$1" status
+            if ! status=$(compare_status "$SHA" "$cur"); then
+              echo "::warning::Could not compare $SHA with latest ($cur)."
+              return 1
+            fi
+            case "$status" in
+              ahead|identical)
+                echo "latest ($cur) already contains $SHA; nothing to do."
+                echo "latest (\`$cur\`) already contains \`$SHA\`; nothing to do." >> "$GITHUB_STEP_SUMMARY"
+                return 0
+                ;;
+            esac
+            return 1
+          }
+
+          if ! old=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/latest" --jq '.object.sha'); then
+            echo "::error::Could not read the latest branch."
+            exit 1
+          fi
+
+          require_on_main "$old"
+
+          if [ "$old" = "$SHA" ]; then
+            echo "latest is already at $SHA; nothing to do."
+            echo "latest already at \`$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if latest_contains_sha "$old"; then
+            exit 0
+          fi
+
+          # force=false: GitHub accepts the update only as a fast-forward.
+          if ! out=$(gh api -X PATCH "$ref" -f sha="$SHA" -F force=false 2>&1); then
+            echo "GitHub's reply: $out"
+            # latest may have moved while this run waited; re-read it.
+            if ! old=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/latest" --jq '.object.sha'); then
+              echo "::error::Could not re-read the latest branch after GitHub refused the update. Not moving latest."
+              exit 1
+            fi
+            require_on_main "$old"
+            if latest_contains_sha "$old"; then
+              exit 0
+            fi
+            if printf '%s' "$out" | grep -qi 'fast forward'; then
+              echo "::error::Not moving latest from $old to $SHA: not a fast-forward (latest at $old is not an ancestor of $SHA). Not forcing; reconcile the branches by hand."
+            elif printf '%s' "$out" | grep -qi 'workflow'; then
+              echo "::error::Not moving latest from $old to $SHA: GitHub's reply mentions workflows. GitHub may refuse the built-in token's update when the commits being published change files under .github/workflows/; if that is the case, a maintainer, after confirming that $SHA is still in the history of main, fast-forwards latest to that checked commit (not to main, which may have moved on) by hand once, for example: $manual. Later runs work again unless their commits also change workflow files."
+            else
+              echo "::error::GitHub refused to move latest from $old to $SHA; see GitHub's reply above. Not forcing."
+            fi
+            exit 1
+          fi
+
+          # $old is latest as this run read it; an overlapping run may have
+          # moved latest between that read and this update.
+          echo "Moved latest to $SHA (latest was $old when this run read it)."
+          echo "latest → \`$SHA\` (was \`$old\` when this run read it)" >> "$GITHUB_STEP_SUMMARY"
