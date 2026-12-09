@@ -13,13 +13,13 @@
 Install the latest version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/main/install.sh -o install.sh && sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/latest/install.sh -o install.sh && sudo bash install.sh
 ```
 
 Install from staging source:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/main/install.sh -o install.sh && sudo bash install.sh --source=staging
+curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/latest/install.sh -o install.sh && sudo bash install.sh --source=staging
 ```
 
 ### Option 2: Clone repository and run
@@ -204,4 +204,4 @@ If needed, you can generate a new one with:
 
 ## Release branch
 
-The one-liner above and bolt-migrate download `install.sh` from the `latest` branch. `latest` follows `main` automatically: after CI and shellcheck pass on a `main` commit, the "publish-latest" workflow fast-forwards `latest` to it (it never forces), and the workflow can also be run by hand from the Actions tab. Runs may overlap; a run whose commit `latest` already contains finishes green with nothing to do. GitHub may refuse the workflow's built-in token when the commits being published change files under `.github/workflows/`; if it does, the run fails and a maintainer fast-forwards `latest` to `main` by hand once. Later runs work again.
+The one-liners above and bolt-migrate download `install.sh` from the `latest` branch. `latest` follows `main` automatically: after CI and shellcheck pass on a `main` commit, the "publish-latest" workflow fast-forwards `latest` to that commit (it never forces), and the workflow can also be run by hand from the Actions tab. Before it moves anything or reports success, the workflow checks that the commit is still in the history of the current `main` and that `latest` has no commits `main` lacks; otherwise the run fails and a maintainer reconciles the branches. Runs may overlap; a run whose commit `latest` already contains finishes green with nothing to do. GitHub may refuse the workflow's built-in token when the commits being published change files under `.github/workflows/`; if it does, the run fails and a maintainer fast-forwards `latest` by hand once to the commit SHA the failed run names (not to `main`, which may have moved on to an unchecked commit), after confirming that this commit is still in the history of `main`. Later runs work again unless their commits also change workflow files. The checks and the update are separate API calls, so a rewrite of `main` or a hand-made move of `latest` in the seconds between them is not caught.
