@@ -13,13 +13,13 @@
 Install the latest version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/main/install.sh -o install.sh && sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/latest/install.sh -o install.sh && sudo bash install.sh
 ```
 
 Install from staging source:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/main/install.sh -o install.sh && sudo bash install.sh --source=staging
+curl -fsSL https://raw.githubusercontent.com/AdminBolt/Installer/refs/heads/latest/install.sh -o install.sh && sudo bash install.sh --source=staging
 ```
 
 ### Option 2: Clone repository and run
@@ -49,6 +49,7 @@ sudo ./install.sh --mariadb-version=10.11
 | `sudo ./install.sh` | Install latest bolt-panel from repo |
 | `sudo ./install.sh --source=<stable\|staging\|testing>` | Install from a specific repository source (`stable` is production, the same packages as the default) |
 | `sudo ./install.sh --mariadb-version=<10.11\|11.4>` | MariaDB series to install: `11.4` (default, supported until 2029-05) or `10.11` (supported until 2028-02). A server that already has a database server keeps it as it is (see below) |
+| `sudo ./install.sh --database=<mariadb\|mysql8.0\|mysql8.4>` | Database engine of a new server. `mariadb` is the default. `mysql8.0` installs `mysql-server` from AppStream, `mysql8.4` the `mysql:8.4` module stream; root gets a random password in `/root/.my.cnf`, the panel is pointed at the server and no MariaDB step runs. Refused with `--skip-database`, with `--mariadb-version` and on a server that already has a database server |
 | `sudo ./install.sh --without=<mail,dns,ftp>` | Leave optional components out, for servers with little memory (see [Optional components](#optional-components)) |
 | `sudo ./install.sh --skip-database` | Run no database step: no MariaDB package, series, root password reset or MariaDB profile. The panel uses the database server already on this server (see below) |
 | `sudo ./install.sh --skip-apache` | Run no Apache step (`manage-my-apache` and the default Apache profile); the web server is then set up by whoever runs the installer |
@@ -201,3 +202,7 @@ After installation, the script prints an admin SSO URL.
 If needed, you can generate a new one with:
 
 `bolt-cli admin-sso-generate`
+
+## Release branch
+
+The one-liners above and bolt-migrate download `install.sh` from the `latest` branch. `latest` follows `main` automatically: after CI and shellcheck pass on a `main` commit, the "publish-latest" workflow fast-forwards `latest` to that commit (it never forces), and the workflow can also be run by hand from the Actions tab. Before it moves anything or reports success, the workflow checks that the commit is still in the history of the current `main` and that `latest` has no commits `main` lacks; otherwise the run fails and a maintainer reconciles the branches. Runs may overlap; a run whose commit `latest` already contains finishes green with nothing to do. GitHub may refuse the workflow's built-in token when the commits being published change files under `.github/workflows/`; if it does, the run fails and a maintainer fast-forwards `latest` by hand once to the commit SHA the failed run names (not to `main`, which may have moved on to an unchecked commit), after confirming that this commit is still in the history of `main`. Later runs work again unless their commits also change workflow files. The checks and the update are separate API calls, so a rewrite of `main` or a hand-made move of `latest` in the seconds between them is not caught.
