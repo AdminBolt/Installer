@@ -38,6 +38,9 @@ BOLT_SOURCE=""
 ADMIN_EMAIL=""
 # --mariadb-version=; empty = the default below on a new box (see stage_configuration).
 MARIADB_SERIES=""
+# Set when --mariadb-version= is on the command line, so an empty value is
+# refused instead of being taken as the default.
+MARIADB_SERIES_GIVEN=0
 # --force-existing-server: install on a server that is already in use (see check_existing_server).
 FORCE_EXISTING_SERVER=0
 # AB-2104: name of the first panel administrator; empty = "admin". "random" = admin-<6 random characters>.
@@ -51,6 +54,11 @@ readonly DEFAULT_MARIADB_SERIES="11.4"
 # installer run never replaces one.
 SKIP_DATABASE=0
 SKIP_APACHE=0
+# --database=<mariadb|mysql8.0|mysql8.4>; not given = mariadb.
+DATABASE_ENGINE=""
+# Set when --database= is on the command line, so an empty value is refused
+# instead of being taken as the default.
+DATABASE_GIVEN=0
 DATABASE_SKIP_REASON=""
 DATABASE_SKIP_DECIDED=0
 # Packages that mean a database server is installed. The globs go to rpm -qa.
@@ -844,6 +852,11 @@ report_on_exit() {
     local rc=$?
     trap '' PIPE INT TERM HUP
     set +e
+    # Never leave a new mysqld with root's empty password behind,
+    # nor a marker for a server that was never installed.
+    mysql_engine_close_open_root 2>&1
+    mysql_engine_leave_first_start 2>&1
+    mysql_engine_drop_unused_marker 2>&1
     if ((INSTALL_MARKER_CREATED)); then rm -f "$REPORT_MARKER"; fi
     # A failed install with --force-existing-server: the backup path again,
     # since the install never reaches the summary that names it.
@@ -1703,6 +1716,18 @@ stage_prerequisites() {
     probe_external_repositories
     # AB-2331: decided before anything is installed, and said once.
     database_skip_decide
+    # --database=mysql* installs a new server; it never goes over
+    # one that is there (that is --skip-database's job, keeping it).
+    if [[ "$DATABASE_ENGINE" == mysql* ]] && ((SKIP_DATABASE)); then
+        print_error "--database=${DATABASE_ENGINE} installs a new MySQL server, but this server already has a database server (${DATABASE_SKIP_REASON}). Run the installer without --database to keep that server."
+        report_fail check_commands invalid_argument
+        exit 1
+    fi
+    # A MySQL install dnf cannot run stops here, before any
+    # package is installed.
+    if [[ "$DATABASE_ENGINE" == mysql* ]]; then
+        mysql_engine_precheck
+    fi
     check_existing_server
     # AB-2106: a bad key stops the install here, before anything is changed.
     if [[ -n "$SSH_KEY_ARG" ]]; then
@@ -3055,7 +3080,33 @@ stage_configuration() {
     # that is there instead.
     database_skip_decide
     if ((SKIP_DATABASE)); then
-        agent_db_credentials_from_my_cnf
+        # A server that was here: its login may well not be in ROOT_MY_CNF
+        # (socket authentication), so the warning is all it gets, as before.
+        agent_db_credentials_from_my_cnf || true
+        # The panel reads which server that is now too: also the MySQL
+        # server of an earlier --database run that stopped before it got
+        # here, which the panel would take for MariaDB until the nightly
+        # refresh. A warning, as for the login.
+        if ! database_server_refresh; then
+            echo -e "${YELLOW}WARNING:${NC} the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database"
+        fi
+    elif [[ "$DATABASE_ENGINE" == mysql* ]]; then
+        # MySQL instead of MariaDB. From here on it is a server the
+        # panel did not install, as on a converted server: no MariaDB step.
+        install_mysql_engine
+        # The login this install just wrote: bolt-agent without it has no
+        # database at all, so it is a failed step, not a warning.
+        if ! agent_db_credentials_from_my_cnf; then
+            FAILED_STEPS+=("bolt-agent database login: ${AGENT_CONF} was not updated with the login in ${ROOT_MY_CNF}; set [dbservers.mariadb] user= and password= there")
+        fi
+        # The panel reads which server it runs (flavor, version, unit) now
+        # rather than at the next nightly refresh: until then it takes the
+        # server for MariaDB, and on MySQL 8.4 a Connect Database would send
+        # default_authentication_plugin, which 8.4 refuses. Tried twice, and
+        # a second failure is listed with the command.
+        if ! database_server_refresh; then
+            FAILED_STEPS+=("Database server refresh: the panel could not read the database server; run bolt-cli refresh-database-server before Connect Database")
+        fi
     else
         stage_configuration_mariadb
     fi
@@ -3400,15 +3451,423 @@ install_pinned_extra_packages() {
 # Governor on CloudLinux, a cPanel server being converted) and start MariaDB
 # on its data directory.
 
+# MySQL instead of MariaDB, from the distribution's AppStream: 8.0
+# is the plain mysql-server package, 8.4 the mysql:8.4 module stream. The
+# server is started, root gets a random password (the package initialises it
+# with none, on the socket), and the login goes to ROOT_MY_CNF, where the
+# agent's database login is taken from as on any server the panel did not
+# install. The steps after it skip MariaDB (SKIP_DATABASE). A failure stops
+# the install: the panel cannot run without its database server.
+MYSQL_READY_WAIT_SECONDS=60
+# Set from the start of mysqld until root has its password: the package
+# initialises root with none, so a mysqld left running then lets any local
+# user sign in as root. Every way out of the install in that window stops
+# mysqld (mysql_engine_failed, and report_on_exit for the others). mysqld is
+# enabled only once root has its password, and the marker file is there for
+# the whole window: an install killed in it (SIGKILL, a reboot) leaves the
+# marker, and the next run refuses the server (database_skip_decide).
+MYSQL_ROOT_OPEN=0
+MYSQL_ROOT_OPEN_MARKER="/root/.adminbolt-mysql-root-without-password"
+# This run wrote the marker (before the package install).
+MYSQL_MARKER_WRITTEN=0
+MYSQL_LOGIN_TMP=""
+# The packages' data directory. An install that finds it with files in it
+# (lost+found of a file system of its own aside) runs on a data directory
+# kept from an earlier install.
+MYSQL_DATADIR="/var/lib/mysql"
+# The first start of a new server: root has
+# no password until the installer sets it, so mysqld then takes no network
+# connection and no X protocol, and its only socket is in a 0700 directory
+# of the mysql user, which root alone can reach. No local user can sign in
+# as root in that window, also when the installer is killed in it (the
+# server keeps these settings until they are removed).
+MYSQL_FIRST_START_CNF="/etc/my.cnf.d/zz-adminbolt-first-start.cnf"
+MYSQL_FIRST_START_DIR="/run/adminbolt-mysql-first-start"
+# This run wrote the first start's settings and has not ended the first
+# start yet. It stays 1 until mysqld was enabled and restarted with its own
+# settings, so a run cut off in the middle of that (a TERM during
+# systemctl enable) ends it again from the EXIT trap.
+MYSQL_FIRST_START=0
+# From root's new password until the first start has ended, this file says
+# what is left to do, for a run killed where no trap runs (SIGKILL, a
+# reboot): line 1 "enable" (this run set root's password: mysqld is enabled)
+# or "keep" (a kept data directory: it is not), line 2 the file with root's
+# new login while it is not in ROOT_MY_CNF yet. The next run finishes it
+# (database_skip_decide). With MYSQL_ROOT_OPEN_MARKER, one of the two is on
+# disk from the package install until the first start has ended.
+MYSQL_FIRST_START_END_MARKER="/root/.adminbolt-mysql-first-start-ending"
+# root is not open any more: this run set its password (MYSQL_ROOT_SET), or
+# a kept data directory has its own. Only then may the first start end.
+MYSQL_ROOT_SAFE=0
+MYSQL_ROOT_SET=0
+# mysql-server and the provider of the /etc/my.cnf it requires, by name:
+# on CloudLinux 9 the provider dnf picks for 8.4 is
+# cl-MariaDB100-libs, whose files conflict with mysql-common and
+# mysql-errmsg, so the 8.4 install failed on every run. 8.0 there resolves
+# to mariadb-connector-c-config by itself.
+MYSQL_ENGINE_PACKAGES=(mysql-server mariadb-connector-c-config)
+
+# The mysql module stream for the version: reset for both versions, so a
+# stream an earlier --database=mysql8.4 run enabled does not give 8.0's
+# install the 8.4 server, and mysql:8.4 enabled for 8.4.
+mysql_engine_module() {
+    dnf -y -q module reset mysql >/dev/null 2>&1 || true
+    [[ "${DATABASE_ENGINE#mysql}" == "8.4" ]] || return 0
+    dnf -y -q module enable mysql:8.4
+}
+
+# Stage 1: dnf's test of the MySQL install, before any
+# package is installed. A transaction dnf cannot run (a file conflict, a
+# package no repository has) stopped the install only in Stage 3, after the
+# Bolt packages. The test installs nothing, and the module stream is reset
+# again after it, as it was.
+mysql_engine_precheck() {
+    local out
+    print_info "Checking that MySQL ${DATABASE_ENGINE#mysql} can be installed (dnf test transaction)"
+    if ! out=$(mysql_engine_module 2>&1); then
+        dnf -y -q module reset mysql >/dev/null 2>&1 || true
+        mysql_engine_refused "the mysql:8.4 module stream could not be enabled" "$out"
+    fi
+    if ! out=$(dnf -y --setopt=tsflags=test install "${MYSQL_ENGINE_PACKAGES[@]}" 2>&1); then
+        dnf -y -q module reset mysql >/dev/null 2>&1 || true
+        mysql_engine_refused "dnf's test of the install failed" "$out"
+    fi
+    dnf -y -q module reset mysql >/dev/null 2>&1 || true
+    print_success "MySQL ${DATABASE_ENGINE#mysql} can be installed"
+}
+
+# The Stage 1 refusal: nothing is installed yet, so there is nothing to undo.
+mysql_engine_refused() {
+    print_error "MySQL ${DATABASE_ENGINE#mysql} cannot be installed on this server: $1. Nothing was installed."
+    [[ -z "$2" ]] || printf '%s\n' "$2" | grep -v '^[[:space:]]*$' | tail -n 8 >&2
+    report_fail mariadb package_install_failed
+    exit 1
+}
+
+install_mysql_engine() {
+    local version="${DATABASE_ENGINE#mysql}" password waited=0 running login sock datadir_kept=0
+    # Reported under the database server's step id (mariadb): the install
+    # report knows a fixed set of steps.
+    report_step_start mariadb
+    print_info "MySQL ${version} (--database=${DATABASE_ENGINE})"
+    if ! mysql_engine_module; then
+        mysql_engine_failed "the mysql:8.4 module stream could not be enabled"
+    fi
+    # Before the package: a data directory kept from an earlier install
+    # (its root may have a password of its own).
+    mysql_engine_datadir_used && datadir_kept=1
+    # Before the package: a kill right after its install leaves a server
+    # that would create root without a password on its first start.
+    if ! : >"$MYSQL_ROOT_OPEN_MARKER"; then
+        mysql_engine_failed "${MYSQL_ROOT_OPEN_MARKER} could not be written"
+    fi
+    MYSQL_MARKER_WRITTEN=1
+    # The first start's settings before the package too, so even a start by
+    # a package scriptlet would be a private one.
+    sock="${MYSQL_FIRST_START_DIR}/mysql.sock"
+    if ! { mkdir -p "${MYSQL_FIRST_START_CNF%/*}" &&
+        printf '# AdminBolt installer: the first start of a new MySQL server, until root has a password.\n# Removing it while root has none opens the server to every local user.\n[mysqld]\nskip-networking\nloose-mysqlx=OFF\nsocket=%s\n' "$sock" >"$MYSQL_FIRST_START_CNF"; }; then
+        mysql_engine_failed "the settings of the first start could not be written (${MYSQL_FIRST_START_CNF})"
+    fi
+    MYSQL_FIRST_START=1
+    if ! dnf -y install "${MYSQL_ENGINE_PACKAGES[@]}"; then
+        mysql_engine_failed "mysql-server could not be installed"
+    fi
+    MYSQL_ROOT_OPEN=1
+    # A mysqld its package started itself did not go through the private
+    # first start: it is stopped and disabled like an open one.
+    if systemctl is-active --quiet mysqld; then
+        mysql_engine_failed "mysqld was started by its package before the installer started it"
+    fi
+    # The socket's directory: the mysql user exists only once the package is in.
+    if ! { rm -rf "$MYSQL_FIRST_START_DIR" && mkdir -m 0700 "$MYSQL_FIRST_START_DIR" && chown mysql:mysql "$MYSQL_FIRST_START_DIR"; }; then
+        mysql_engine_failed "the directory of the first start's socket could not be made (${MYSQL_FIRST_START_DIR})"
+    fi
+    if ! systemctl start mysqld; then
+        mysql_engine_failed "mysqld could not be started"
+    fi
+    # --no-defaults until root has its password: a [client] password left in
+    # ROOT_MY_CNF by an earlier setup is not the new server's, and with it
+    # the client is refused (mysqladmin ping still exits 0 then). MySQL's
+    # clients still read ~/.mylogin.cnf under --no-defaults, so it is pointed
+    # at /dev/null; the socket is the first start's own.
+    until MYSQL_TEST_LOGIN_FILE=/dev/null mysqladmin --no-defaults --socket="$sock" -uroot --connect-timeout=5 ping >/dev/null 2>&1; do
+        ((waited >= MYSQL_READY_WAIT_SECONDS)) && mysql_engine_failed "mysqld did not answer within ${MYSQL_READY_WAIT_SECONDS} seconds"
+        sleep 1
+        waited=$((waited + 1))
+    done
+    # Hex only: nothing in it needs quoting in SQL or in an option file.
+    password=$(od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [[ "$password" =~ ^[0-9a-f]{48}$ ]] || mysql_engine_failed "no random password could be made"
+    # The new login is on disk (0600, next to ROOT_MY_CNF) and the old file
+    # is kept before root's password changes, so the password is never only
+    # on the server.
+    if [[ -e "$ROOT_MY_CNF" ]] && ! cp -p "$ROOT_MY_CNF" "${ROOT_MY_CNF}.bak-$(date -u '+%Y%m%dT%H%M%SZ')"; then
+        mysql_engine_failed "the existing ${ROOT_MY_CNF} could not be backed up"
+    fi
+    if ! login=$(umask 077 && mktemp "${ROOT_MY_CNF}.new.XXXXXX"); then
+        mysql_engine_failed "no file for root's new login could be made next to ${ROOT_MY_CNF}"
+    fi
+    MYSQL_LOGIN_TMP="$login"
+    if ! printf '[client]\nuser=root\npassword="%s"\n' "$password" >"$login"; then
+        rm -f "$login"
+        mysql_engine_failed "root's new login could not be written"
+    fi
+    # On disk before the server has the password: a reboot right after the
+    # ALTER must not leave the only copy in a file never written out.
+    sync "$login" 2>/dev/null || true
+    # The statement goes in on stdin from the printf builtin: on the mysql
+    # command line the new password would show in ps and /proc to every user
+    # while the client runs.
+    if ! printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$password" | MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NB >/dev/null 2>&1; then
+        rm -f "$login"
+        # A data directory kept from an earlier install where root already
+        # has a password (Access denied, ERROR 1045): root is not open, so
+        # mysqld is not stopped. Only for a data directory that was there
+        # before the package; on a new one nobody but root could reach the
+        # first start, so it is no kept password and mysqld is stopped. Any
+        # other error (mysqld gone) stops it too.
+        if ((datadir_kept)) && MYSQL_TEST_LOGIN_FILE=/dev/null mysql --no-defaults --socket="$sock" -uroot --connect-timeout=10 -NBe 'SELECT 1' 2>&1 >/dev/null | grep -q '^ERROR 1045 '; then
+            # Not open: mysqld goes on with its own settings, as before the
+            # private first start, and is not enabled.
+            MYSQL_ROOT_OPEN=0
+            MYSQL_ROOT_SAFE=1
+            mysql_engine_mark_ending keep ||
+                print_error "${MYSQL_FIRST_START_END_MARKER} could not be written"
+            rm -f "$MYSQL_ROOT_OPEN_MARKER"
+            mysql_engine_failed "root's password could not be set: root already has a password on this server's data directory (${MYSQL_DATADIR}, kept from an earlier install?); mysqld runs with its own settings and is not enabled. To keep that server: put its root login into ${ROOT_MY_CNF} ([client] user= and password=), run systemctl enable mysqld, then run the installer again without --database. Otherwise: systemctl disable --now mysqld, dnf -y remove mysql-server and move ${MYSQL_DATADIR} away"
+        fi
+        mysql_engine_failed "root's password could not be set"
+    fi
+    MYSQL_ROOT_SET=1
+    MYSQL_ROOT_SAFE=1
+    MYSQL_ROOT_OPEN=0
+    # What is left to do goes on disk before the root-open marker goes, so a
+    # kill from here on is finished by the next run.
+    if ! mysql_engine_mark_ending enable; then
+        rm -f "$MYSQL_ROOT_OPEN_MARKER"
+        mysql_engine_failed "${MYSQL_FIRST_START_END_MARKER} could not be written"
+    fi
+    rm -f "$MYSQL_ROOT_OPEN_MARKER"
+    # root has its password: its login into place, the server enabled and
+    # started with its own settings (also on every way out from here,
+    # through mysql_engine_failed and the EXIT trap).
+    if ! mysql_engine_leave_first_start; then
+        mysql_engine_failed "mysqld did not go on with its own settings after the first start"
+    fi
+    sock=$(mysql_engine_socket)
+    waited=0
+    until MYSQL_TEST_LOGIN_FILE=/dev/null mysqladmin --no-defaults --socket="$sock" -uroot --connect-timeout=5 ping >/dev/null 2>&1; do
+        ((waited >= MYSQL_READY_WAIT_SECONDS)) && mysql_engine_failed "mysqld did not answer within ${MYSQL_READY_WAIT_SECONDS} seconds after the first start"
+        sleep 1
+        waited=$((waited + 1))
+    done
+    running=$(MYSQL_TEST_LOGIN_FILE=/dev/null mysql --defaults-file="$ROOT_MY_CNF" --socket="$sock" --connect-timeout=10 -NBe 'SELECT VERSION();' 2>/dev/null) || running=""
+    if [[ "$running" != "${version}."* ]]; then
+        mysql_engine_failed "the server reports version '${running:-none}', not MySQL ${version}"
+    fi
+    SKIP_DATABASE=1
+    DATABASE_SKIP_REASON="MySQL ${version} installed by --database=${DATABASE_ENGINE}"
+    report_step_result mariadb ok
+    print_success "MySQL ${running} installed; root's login is in ${ROOT_MY_CNF}"
+}
+
+mysql_engine_failed() {
+    print_error "MySQL ${DATABASE_ENGINE#mysql} was not installed: $1."
+    mysql_engine_close_open_root
+    mysql_engine_leave_first_start
+    mysql_engine_drop_unused_marker
+    report_fail mariadb package_install_failed
+    exit 1
+}
+
+# The marker stands for a MySQL server this run installed whose root may
+# have no password. When the package install left no mysql-server behind,
+# there is no such server, and the marker would only mislead.
+# A package that is installed keeps it, also when mysqld never started:
+# its first start would create root without a password.
+mysql_engine_drop_unused_marker() {
+    ((MYSQL_MARKER_WRITTEN)) || return 0
+    ((MYSQL_ROOT_OPEN)) && return 0
+    rpm -q mysql-server >/dev/null 2>&1 && return 0
+    rm -f "$MYSQL_ROOT_OPEN_MARKER"
+    MYSQL_MARKER_WRITTEN=0
+    # Nor the first start's settings, written before the package.
+    if ((MYSQL_FIRST_START)); then
+        rm -f "$MYSQL_FIRST_START_CNF"
+        rm -rf "$MYSQL_FIRST_START_DIR"
+        MYSQL_FIRST_START=0
+    fi
+}
+
+# Ends the private first start once root is not open any more (this run set
+# its password, or a kept data directory has its own): root's new login goes
+# into place first, as it is the only copy of the password, then the first
+# start ends (mysql_engine_end_first_start), and the ending marker goes once
+# all of it is done. Called on the way to success and on every way out
+# while the settings are there; never while root is open. MYSQL_FIRST_START
+# is cleared only after the restart, so a run cut off in the middle (a TERM
+# during systemctl enable) does it all again from the EXIT trap.
+mysql_engine_leave_first_start() {
+    local rc=0
+    ((MYSQL_ROOT_SAFE)) || return 0
+    if ((MYSQL_ROOT_SET)) && [[ -n "$MYSQL_LOGIN_TMP" ]]; then
+        if mysql_engine_place_login "$MYSQL_LOGIN_TMP"; then
+            MYSQL_LOGIN_TMP=""
+        else
+            rc=1
+        fi
+    fi
+    ((MYSQL_FIRST_START)) || return "$rc"
+    mysql_engine_end_first_start "$MYSQL_ROOT_SET" || rc=1
+    MYSQL_FIRST_START=0
+    # Kept while the login is not in place or mysqld did not come back: the
+    # next run tries again.
+    ((rc)) || rm -f "$MYSQL_FIRST_START_END_MARKER"
+    return "$rc"
+}
+
+# Moves root's new login (the file $1) to ROOT_MY_CNF. A file that is not
+# there any more was moved already: in this run only this mv takes it away,
+# and a run killed right after the mv leaves its name in the ending marker.
+mysql_engine_place_login() {
+    [[ -e "$1" ]] || return 0
+    if mv -f "$1" "$ROOT_MY_CNF"; then
+        chmod 600 "$ROOT_MY_CNF" 2>/dev/null || true
+        return 0
+    fi
+    print_error "root's new login could not be moved to ${ROOT_MY_CNF}; it is in ${1}"
+    return 1
+}
+
+# Ends a first start whose root has a password: its settings go, mysqld is
+# enabled when $1 is 1 (this run set root's password) and restarts with its
+# own settings. Each step can run again, so a run cut off in it is finished
+# by the EXIT trap or by the next run.
+mysql_engine_end_first_start() {
+    local rc=0
+    if ! rm -f "$MYSQL_FIRST_START_CNF"; then
+        print_error "the first start's settings could not be removed: rm -f ${MYSQL_FIRST_START_CNF}, then systemctl enable mysqld and systemctl restart mysqld"
+        return 1
+    fi
+    if [[ "$1" == 1 ]] && ! systemctl enable mysqld >/dev/null 2>&1; then
+        print_error "mysqld could not be enabled: run systemctl enable mysqld"
+        rc=1
+    fi
+    if ! systemctl restart mysqld >/dev/null 2>&1; then
+        print_error "mysqld did not start again with its own settings: see systemctl status mysqld"
+        rc=1
+    fi
+    rm -rf "$MYSQL_FIRST_START_DIR"
+    return "$rc"
+}
+
+# Writes MYSQL_FIRST_START_END_MARKER: $1 is enable or keep; the file with
+# root's new login goes on line 2 when this run set the password. Synced, so
+# a reboot right after it does not leave an empty file.
+mysql_engine_mark_ending() {
+    local login=""
+    [[ "$1" == enable ]] && login="$MYSQL_LOGIN_TMP"
+    (umask 077 && printf '%s\n%s\n' "$1" "$login" >"$MYSQL_FIRST_START_END_MARKER") || return 1
+    sync "$MYSQL_FIRST_START_END_MARKER" 2>/dev/null || true
+}
+
+# The next run's half of MYSQL_FIRST_START_END_MARKER: an earlier run was
+# killed after root had its password and before the first start had ended,
+# so mysqld may still run on the first start's private socket, or not be
+# enabled. root has a password, so a root-open marker beside it is left from
+# the instant between the two writes and goes too. root's login goes into
+# place and the first start ends as that run would have ended it; only the
+# kept data directory wrote "keep". With mysql-server gone there is nothing
+# left to end. A failure stops the install: the panel cannot use a server
+# that does not answer on its own socket.
+mysql_engine_finish_earlier_first_start() {
+    local mode login enable=1
+    mode=$(sed -n 1p "$MYSQL_FIRST_START_END_MARKER" 2>/dev/null)
+    login=$(sed -n 2p "$MYSQL_FIRST_START_END_MARKER" 2>/dev/null)
+    rm -f "$MYSQL_ROOT_OPEN_MARKER"
+    if ! rpm -q mysql-server >/dev/null 2>&1; then
+        rm -f "$MYSQL_FIRST_START_CNF" "$MYSQL_FIRST_START_END_MARKER"
+        rm -rf "$MYSQL_FIRST_START_DIR"
+        return 0
+    fi
+    [[ "$mode" == keep ]] && enable=0
+    print_info "An earlier run of this installer stopped while the first start of its MySQL server was ending (${MYSQL_FIRST_START_END_MARKER}); ending it now"
+    # Only a login file of the installer's own name, as mktemp made it.
+    if [[ "$login" == "${ROOT_MY_CNF}.new."* && "${login#"${ROOT_MY_CNF}.new."}" =~ ^[A-Za-z0-9]+$ && -f "$login" && ! -L "$login" ]]; then
+        if ! mysql_engine_place_login "$login"; then
+            report_fail check_existing_server existing_server
+            exit 1
+        fi
+    fi
+    if ! mysql_engine_end_first_start "$enable"; then
+        print_error "The first start of the MySQL server an earlier run installed could not be ended (see above); the next run of the installer tries again."
+        report_fail check_existing_server existing_server
+        exit 1
+    fi
+    rm -f "$MYSQL_FIRST_START_END_MARKER"
+    print_success "MySQL runs with its own settings; root's login is in ${ROOT_MY_CNF}"
+}
+
+# Stops and disables mysqld while root still has no password (MYSQL_ROOT_OPEN).
+mysql_engine_close_open_root() {
+    ((MYSQL_ROOT_OPEN)) || return 0
+    # A login made for a password that was never set.
+    [[ -z "$MYSQL_LOGIN_TMP" ]] || rm -f "$MYSQL_LOGIN_TMP"
+    if systemctl disable --now mysqld >/dev/null 2>&1; then
+        print_error "mysqld was stopped and disabled: its root account had no password yet. $(mysql_engine_remove_advice)"
+    else
+        print_error "mysqld could not be stopped and its root account has no password: run 'systemctl disable --now mysqld' now. $(mysql_engine_remove_advice)"
+    fi
+    MYSQL_ROOT_OPEN=0
+}
+
+# The socket mysqld listens on, from the server's own configuration
+# (mysql-server.cnf on AppStream, cl-MySQL's my.cnf); the packages' default
+# when it names none.
+mysql_engine_socket() {
+    local s
+    local defaults=()
+    # The server's own files only, not root's ~/.my.cnf.
+    [[ -f /etc/my.cnf ]] && defaults=(--defaults-file=/etc/my.cnf)
+    s=$(my_print_defaults "${defaults[@]}" mysqld 2>/dev/null | sed -n 's/^--socket=//p' | tail -n 1)
+    echo "${s:-/var/lib/mysql/mysql.sock}"
+}
+
+# Whether MYSQL_DATADIR holds anything but lost+found (a file system of its own).
+mysql_engine_datadir_used() {
+    local entry
+    [[ -d "$MYSQL_DATADIR" ]] || return 1
+    for entry in "$MYSQL_DATADIR"/* "$MYSQL_DATADIR"/.[!.]*; do
+        [[ -e "$entry" && "${entry##*/}" != "lost+found" ]] && return 0
+    done
+    return 1
+}
+
+mysql_engine_remove_advice() {
+    echo "The installer refuses this server until it is removed: dnf -y remove mysql-server, move /var/lib/mysql away (this install put no data in it), and rm -f ${MYSQL_FIRST_START_CNF}."
+}
+
+# The panel reads which database server it runs (flavor, version, unit);
+# tried twice, five seconds apart.
+database_server_refresh() {
+    bolt-cli refresh-database-server || { sleep 5; bolt-cli refresh-database-server; }
+}
+
 # Prints why the box counts as having a database server; fails when it has
 # none. A server that answers is enough (mysqladmin ping exits 0 even when it
-# refuses the login); so is any server package, running or not.
+# refuses the login); so is any server package, running or not. The ping
+# reads no option file (Installer DEVELOPMENT-RULES section 2): a stale or
+# foreign /root/.my.cnf does not decide whether a server is there. It goes
+# to the socket of the server's own configuration; a server elsewhere is
+# found by its package.
 database_server_found() {
-    local admin p hit
+    local admin p hit sock
     local -a globs
+    sock=$(mysql_engine_socket)
     for admin in mysqladmin mariadb-admin; do
         command -v "$admin" >/dev/null 2>&1 || continue
-        if run_bounded 15 "$admin" --connect-timeout=5 ping </dev/null >/dev/null 2>&1; then
+        if MYSQL_TEST_LOGIN_FILE=/dev/null run_bounded 15 "$admin" --no-defaults --socket="$sock" --connect-timeout=5 ping </dev/null >/dev/null 2>&1; then
             echo "a database server answers ($admin ping)"
             return 0
         fi
@@ -3437,6 +3896,33 @@ database_skip_decide() {
     ((DATABASE_SKIP_DECIDED)) && return 0
     DATABASE_SKIP_DECIDED=1
     local found
+    # A run killed after root of its MySQL server had a password and before
+    # that server's first start had ended: ended here, before the server is
+    # looked for (it may not answer on its own socket yet).
+    if [[ -e "$MYSQL_FIRST_START_END_MARKER" ]]; then
+        mysql_engine_finish_earlier_first_start
+    fi
+    # A MySQL server an earlier --database run started and left with root's
+    # empty password is never kept or finished over.
+    if [[ -e "$MYSQL_ROOT_OPEN_MARKER" ]]; then
+        # Also while the data directory stays: its root has no
+        # password, and any MySQL server installed over it starts that way.
+        if database_server_found >/dev/null || mysql_engine_datadir_used; then
+            print_error "An earlier run of this installer started a MySQL server here and stopped before root had a password (${MYSQL_ROOT_OPEN_MARKER}). $(mysql_engine_remove_advice)"
+            report_fail check_existing_server existing_server
+            exit 1
+        fi
+        # Nothing of it is left but the marker and, after a kill during the
+        # package install, the first start's settings: no server reads them
+        # any more.
+        rm -f "$MYSQL_ROOT_OPEN_MARKER"
+        # Not while a package install runs: another installer run may have
+        # just written them for its own first start.
+        if ! pgrep -x dnf >/dev/null 2>&1; then
+            rm -f "$MYSQL_FIRST_START_CNF"
+            rm -rf "$MYSQL_FIRST_START_DIR"
+        fi
+    fi
     if ((SKIP_DATABASE)); then
         DATABASE_SKIP_REASON="--skip-database"
     elif found=$(database_server_found); then
@@ -3493,7 +3979,9 @@ ini_value() {
 # ([client], then [mysql]; user root when only a password is there), the way
 # bolt-migrate does it after the install, and written the same way (quoted),
 # so its later sync finds the same values. The file is rewritten in place:
-# the agent watches it and reloads it, as after the MariaDB step.
+# the agent watches it and reloads it, as after the MariaDB step. Fails when
+# bolt-agent was not given the login; a login
+# it already has is no failure.
 agent_db_credentials_from_my_cnf() {
     local user="" pass="" v cur_user cur_pass tmp
     if [[ -r "$ROOT_MY_CNF" ]]; then
@@ -3505,15 +3993,15 @@ agent_db_credentials_from_my_cnf() {
     [[ -n "$pass" && -z "$user" ]] && user="root"
     if [[ -z "$pass" ]]; then
         echo -e "${YELLOW}WARNING:${NC} no database password in ${ROOT_MY_CNF}: set user= and password= of the database administrator in [dbservers.mariadb] of ${AGENT_CONF} (bolt-agent reloads it by itself)"
-        return 0
+        return 1
     fi
     if [[ "$user$pass" == *\"* ]]; then
         echo -e "${YELLOW}WARNING:${NC} the database login in ${ROOT_MY_CNF} contains a double quote, which ${AGENT_CONF} cannot hold: set [dbservers.mariadb] user= and password= there by hand"
-        return 0
+        return 1
     fi
     if [[ ! -f "$AGENT_CONF" ]]; then
         echo -e "${YELLOW}WARNING:${NC} ${AGENT_CONF} not found: bolt-agent cannot be pointed at the database server"
-        return 0
+        return 1
     fi
     cur_user=$(ini_value "$AGENT_CONF" dbservers.mariadb user)
     cur_pass=$(ini_value "$AGENT_CONF" dbservers.mariadb password)
@@ -3523,7 +4011,7 @@ agent_db_credentials_from_my_cnf() {
     fi
     if ! tmp=$(mktemp "${AGENT_CONF}.XXXXXX" 2>/dev/null); then
         echo -e "${YELLOW}WARNING:${NC} could not update ${AGENT_CONF}: set [dbservers.mariadb] user= and password= there by hand"
-        return 0
+        return 1
     fi
     # Values through the environment: awk -v would turn backslashes into escapes.
     if DB_USER="$user" DB_PASS="$pass" awk '
@@ -3561,18 +4049,20 @@ agent_db_credentials_from_my_cnf() {
     else
         rm -f "$tmp"
         echo -e "${YELLOW}WARNING:${NC} could not update ${AGENT_CONF}: set [dbservers.mariadb] user= and password= there by hand"
+        return 1
     fi
     return 0
 }
 
 # ---------- Main ----------
 print_usage() {
-    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--without=<mail,dns,ftp>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
+    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
     echo "AlmaLinux 9 / Rocky Linux 9 / CloudLinux 9. Stages: 1=ready check, 2=(2.1 settings, 2.2 prereq packages, 2.3 bolt packages), 3=post-install."
     echo "If --version is not provided, latest bolt-panel from repo is installed."
     echo "If --source is not provided, the bolt-repo RPM from adminbolt is used (default). Otherwise the repos point at that channel: stable is production (the same packages as the default), staging and testing are the pre-release channels (PR builds: testing)."
     echo "--agent-version installs exactly that bolt-agent build (e.g. 1.30.4-1.el9); --package=<bolt-name>=<version-release> does the same for another bolt-* package (repeatable, e.g. --package=bolt-php=8.4.14-1.el9). Both come from the repositories --source selects (PR builds: --source=testing); the install stops before any Bolt package is installed when a version is not there."
     echo "--skip-database runs no database step (no MariaDB package, series, root password reset or my.cnf profile); the panel uses the MySQL/MariaDB server already on this server, with the administrator login from ${ROOT_MY_CNF} ([client] user= and password=) copied into [dbservers.mariadb] of ${AGENT_CONF}. The database steps are skipped by themselves when a database server answers (mysqladmin ping) or a server package is installed (MariaDB-server, mariadb-server, mysql-server, cl-MySQL*, cl-MariaDB*, ...)."
+    echo "--database=mysql8.0 or --database=mysql8.4 installs MySQL from the distribution (AppStream) instead of MariaDB, sets a random root password in ${ROOT_MY_CNF} and points the panel at it; MariaDB (the default, --database=mariadb) is not installed then. It cannot be combined with --skip-database or --mariadb-version, and it refuses a server that already has a database server."
     echo "--skip-apache runs no Apache step (manage-my-apache and its default profile); the web server is then the caller's to set up."
     echo "--cpanel-conversion is passed by bolt-migrate when it converts a live cPanel server in place (a cPanel server with --skip-apache is recognised by itself): PowerDNS, Postfix and Dovecot that cannot install because cPanel's cpanel-pdns, cpanel-exim or cpanel-dovecot still owns them are listed as left to the conversion, which installs them at the cutover, and do not fail the install. Without cPanel's package a failure stays a failure."
     echo "If --mariadb-version is not provided, MariaDB ${DEFAULT_MARIADB_SERIES} is installed (long-term series, supported until 2029); --mariadb-version=10.11 installs the previous long-term series (supported until 2028). A server that already has a database server keeps it as it is (see --skip-database)."
@@ -3643,6 +4133,7 @@ main() {
                 ;;
             --mariadb-version=*)
                 MARIADB_SERIES="${arg#--mariadb-version=}"
+                MARIADB_SERIES_GIVEN=1
                 ;;
             --without=*)
                 # Joined with a comma, so an empty occurrence stays visible and is refused.
@@ -3659,6 +4150,10 @@ main() {
                 ;;
             --skip-database)
                 SKIP_DATABASE=1
+                ;;
+            --database=*)
+                DATABASE_ENGINE="${arg#--database=}"
+                DATABASE_GIVEN=1
                 ;;
             --skip-apache)
                 SKIP_APACHE=1
@@ -3721,7 +4216,7 @@ main() {
             "$YELLOW" "$NC" "$(shown_arg "$REPORT_CHANNEL_ARG")" "${REPORT_CHANNELS// /, }"
     fi
 
-    if [[ -n "$MARIADB_SERIES" ]]; then
+    if ((MARIADB_SERIES_GIVEN)); then
         case "$MARIADB_SERIES" in
             10.11|11.4) ;;
             *)
@@ -3732,6 +4227,28 @@ main() {
                 exit 1
                 ;;
         esac
+    fi
+
+    # The database engine of a new server. An empty --database= is
+    # refused like any other value it does not know.
+    if ((DATABASE_GIVEN)); then
+        case "$DATABASE_ENGINE" in
+            mariadb|mysql8.0|mysql8.4) ;;
+            *)
+                printf '%bERROR:%b Invalid --database=%s (supported: mariadb, mysql8.0, mysql8.4)\n' \
+                    "$RED" "$NC" "$(shown_arg "$DATABASE_ENGINE")" >&2
+                print_usage
+                report_fail parse_arguments invalid_argument
+                exit 1
+                ;;
+        esac
+        if [[ "$DATABASE_ENGINE" == mysql* ]] && { ((SKIP_DATABASE)) || [[ -n "$MARIADB_SERIES" ]]; }; then
+            printf '%bERROR:%b --database=%s installs MySQL; it cannot be combined with --skip-database or --mariadb-version\n' \
+                "$RED" "$NC" "$DATABASE_ENGINE" >&2
+            print_usage
+            report_fail parse_arguments invalid_argument
+            exit 1
+        fi
     fi
 
     if ((WITHOUT_GIVEN)) && ! set_left_out_components "$WITHOUT_ARG"; then
