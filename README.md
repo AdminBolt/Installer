@@ -88,8 +88,9 @@ sudo ./install.sh --source=testing --agent-version=1.30.4-pr230.1.el9 --package=
 
 `--ssh-key` takes one public key (`ssh-ed25519 AAAA... comment`) or an `https://` URL that returns one key per line.
 `--ssh-key-file` reads the same from a file: public keys, one per line, or one `https://` URL and nothing else.
-Use the file for a URL that holds a token. Every user of the server can read the command line while the installer runs, and sudo writes it to its log. Make the file readable by root only (`chmod 600`). `--ssh-key=https://...` still works and prints a warning.
-curl gets the URL on stdin and reads no `.curlrc`; for a proxy set `https_proxy`. Neither the URL nor what it returned is shown in messages.
+Use the file for a URL that holds a token. Every user of the server can read the command line while the installer runs, and sudo writes it to its log. `--ssh-key=https://...` still works and prints a warning.
+The file must belong to root (or to the user who runs sudo) and nobody else may be able to write it, or to read it when it holds a URL (`chmod 600`). Otherwise the installer stops before it changes anything. Messages show neither the URL nor what it returned.
+Installers before AdminBolt 1.9.11 ignore options they do not know: check that `./install.sh --help` lists `--ssh-key-file` when you use a saved copy.
 The key is checked before anything is installed and added to `/root/.ssh/authorized_keys`; keys already there stay.
 
 At the end of the install, SSH password login for root is turned off only when all of these hold (other users, such as hosting accounts, keep theirs):

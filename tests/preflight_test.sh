@@ -138,6 +138,12 @@ new_server sudo_download
 cp "$INSTALL_SH" "$S/home/linuxuser/install.sh"
 CHILD_INSTALL_SH="$S/home/linuxuser/install.sh" run 'existing_server_findings'
 eq "install.sh downloaded into the cloud user's home: no findings" "STEP= REASON=" "$OUT"
+new_server key_file
+echo key >"$S/home/linuxuser/key.pub"
+run "SSH_KEY_FILE='$S/home/linuxuser/key.pub'; existing_server_findings"
+eq "the --ssh-key-file file in the cloud user's home: no findings" "STEP= REASON=" "$OUT"
+run 'existing_server_findings'
+has "the same file without the option still counts" "user linuxuser (uid 1000) has files" "$OUT"
 new_server sudo_clone
 mkdir -p "$S/home/linuxuser/Installer/.git" "$S/home/linuxuser/Installer/tests"
 cp "$INSTALL_SH" "$S/home/linuxuser/Installer/install.sh"

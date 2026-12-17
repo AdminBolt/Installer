@@ -30,7 +30,7 @@ EXCEPTIONS = {
 
 SECRET_WORDS = {"pass", "password", "passwd", "passphrase", "pw", "pwd", "secret", "token", "credential",
                 "credentials", "cred", "creds", "webhook", "hash", "license", "licence"}
-SECRET_NAMES = {"SSH_KEY_ARG", "api_key", "private_key"}
+SECRET_NAMES = re.compile(r"^ssh_key_arg$|(^|_)(api|private|access|deploy)_?key$", re.I)
 # A name that ends so is not the secret itself.
 HARMLESS_ENDS = {"file", "path", "dir", "tmp", "note", "name", "id", "type", "len", "count", "re", "given"}
 
@@ -47,7 +47,7 @@ OPTION = re.compile(r"^\s*(?:--[\w-]+=?\*?\s*\|\s*)*--([\w-]+)=\*", re.M)
 
 
 def secret_name(name):
-    if name in SECRET_NAMES:
+    if SECRET_NAMES.search(name):
         return True
     if name in ("PWD", "OLDPWD"):
         return False
@@ -66,7 +66,7 @@ class Parser:
         self.s = text
         self.i = 0
         self.commands = []
-        self.scripts = []  # here-documents: often scripts of their own
+        self.scripts = []  # here-documents with a quoted end: scripts written to a file
         self.heredocs = []
 
     def parse(self, end=""):
@@ -135,7 +135,7 @@ class Parser:
                 self.i = m.end()
                 if m.group() in ("<<", "<<-"):
                     m = re.compile(r"[ \t]*(['\"\\]?)([\w.]+)['\"]?").match(s, self.i)
-                    self.heredocs.append(m.group(2))
+                    self.heredocs.append((m.group(2), bool(m.group(1))))
                     self.i = m.end()
                 else:
                     redirect = True
@@ -223,11 +223,12 @@ class Parser:
         raise ValueError("no end of " + s[start:start + 40])
 
     def read_heredocs(self):
-        for name in self.heredocs:
+        for name, quoted in self.heredocs:
             m = re.compile(r"(.*?)^\t*%s$" % re.escape(name), re.S | re.M).match(self.s, self.i)
             if not m:
                 raise ValueError("no end of here-document " + name)
-            self.scripts.append(m.group(1))
+            if quoted or m.group(1).startswith("#!"):
+                self.scripts.append(m.group(1))
             self.i = m.end()
         self.heredocs = []
 
@@ -256,9 +257,10 @@ def functions(text):
     return parts
 
 
-def leaks(commands, launchers, known, seeds=()):
-    """The (variable, program) pairs of commands with a secret argument."""
-    tainted = set(seeds)
+def leaks(commands, launchers, known, seeds=(), extra=()):
+    """The (variable, program) pairs of commands with a secret argument: one of
+    seeds, or without them one with a secret name or in extra."""
+    tainted = set(seeds) | set(extra)
 
     def secret(text):
         for name in VAR.findall(text):
@@ -293,14 +295,14 @@ def leaks(commands, launchers, known, seeds=()):
     return found
 
 
-def script_findings(path, text):
+def script_findings(path, text, extra=()):
     bodies, queue = [], [text]
     while queue:
         for name, body in functions(queue.pop()).items():
             p = Parser(body)
             p.parse()
             bodies.append((name, p.commands))
-            queue += [s for s in p.scripts if s.startswith("#!") and "sh" in s.split("\n")[0]]
+            queue += p.scripts
     known = {name for name, _ in bodies if name}
     launchers = set()
     while True:
@@ -310,7 +312,7 @@ def script_findings(path, text):
         launchers |= more
     found = []
     for name, commands in bodies:
-        for variable, program in leaks(commands, launchers, known):
+        for variable, program in leaks(commands, launchers, known, extra=extra):
             found.append("%s: $%s in the arguments of %s%s" % (path, variable, program, " in " + name if name else ""))
     for option in OPTION.findall(text):
         if secret_name(option) or option.endswith("-key") or option == "key":
@@ -320,6 +322,8 @@ def script_findings(path, text):
 
 def workflow_findings(path, text):
     found, lines, i = [], text.split("\n"), 0
+    # An environment variable made from a secret is one, whatever its name.
+    extra = re.findall(r"(?m)^\s*(?:- )?([A-Za-z_]\w*):.*\$\{\{[^}]*(?:\bsecrets\.|\bgithub\.token\b)", text)
     while i < len(lines):
         m = re.match(r"^(\s*(?:- )?)run:\s*(.*)$", lines[i])
         i += 1
@@ -335,7 +339,7 @@ def workflow_findings(path, text):
         if re.search(r"\$\{\{[^}]*(\bsecrets\.|\bgithub\.token\b)", script):
             found.append("%s: a secrets expression in a run step" % path)
         script = re.sub(r"\$\{\{.*?\}\}", "x", script)
-        found += script_findings(path, re.sub(r"(?m)^ +", "", script))
+        found += script_findings(path, re.sub(r"(?m)^ +", "", script), extra)
     return found
 
 
@@ -394,6 +398,8 @@ BAD = {
     "inside <(...)": 'curl -H @<(tool "$token") https://example.com',
     "an environment prefix does not hide it": 'LC_ALL=C curl "$token"',
     "a script in a here-document": "cat >x <<'EOF'\n#!/bin/bash\ncurl \"$token\"\nEOF\n",
+    "a script written in parts": "{\n    printf '#!/bin/bash'\n    cat <<'EOF'\numask 077\ncurl \"$token\"\nEOF\n} >x",
+    "an upper case name": 'tool "$API_KEY"',
     "an option": 'case "$arg" in\n    --api-token=*) x="${arg#--api-token=}" ;;\nesac',
 }
 GOOD = {
@@ -420,7 +426,7 @@ def check_guard():
         if script_findings("x.sh", script):
             problems.append("guard: %s: found %s" % (name, script_findings("x.sh", script)))
     step = "steps:\n  - name: x\n    env:\n      T: ${{ secrets.T }}\n    run: |\n      %s\n  - run: true\n"
-    for script, want in (('curl "${{ secrets.T }}"', 1), ('curl "$GH_TOKEN"', 1), ('printf %s "$GH_TOKEN" | x', 0)):
+    for script, want in (('curl "${{ secrets.T }}"', 1), ('curl "$GH_TOKEN"', 1), ('curl "$(printf %s "$T" | base64)"', 1), ('printf %s "$GH_TOKEN" | x', 0)):
         got = workflow_findings("x.yml", step.replace("%s", script, 1))
         if len(got) != want:
             problems.append("guard: workflow step %s: want %d, got %s" % (script, want, got))
@@ -431,5 +437,5 @@ if __name__ == "__main__":
     failed = check_guard() + check_repository()
     for problem in failed:
         print("FAIL: " + problem)
-    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 3, len(failed)))
+    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 4, len(failed)))
     sys.exit(1 if failed else 0)
