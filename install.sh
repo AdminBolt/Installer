@@ -1789,8 +1789,9 @@ ssh_key_read_file() {
         return 1
     fi
     # Owner, mode and content of the same open file; the "x" keeps an empty
-    # content apart from a failed read.
-    if ! data=$({ stat -Lc '%u %A' /dev/stdin && cat && echo x; } 2>/dev/null <"$1"); then
+    # content apart from a failed read. The time limit is for a pipe put in
+    # the file's place after the check above.
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%u %A" /dev/stdin && cat && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
         print_error "--ssh-key-file: the file cannot be read"
         return 1
     fi

@@ -201,6 +201,9 @@ refuse_file file-blank ' \n\r\n' "the file is empty"; untouched file-blank
 refuse_file file-missing '' "not a file" 'rm c4nary'; untouched file-missing
 refuse_file file-dir '' "not a file" 'rm c4nary; mkdir c4nary'; untouched file-dir
 refuse_file file-fifo '' "not a file" 'rm c4nary; mkfifo c4nary'; untouched file-fifo
+run_case file-swapped "mkfifo \"\$FAKE/pipe\"; timeout() { command timeout -k 1 1 \"\${@:4}\"; }; eval \"\$(declare -f ssh_key_read_file | sed 's/! -f/-d/')\"; ssh_key_read_file \"\$FAKE/pipe\""
+eq "a pipe put in the file's place: refused, no hang" 1 "$RC"
+check "a pipe put in the file's place: says why" out_has "the file cannot be read"
 refuse_file file-foreign "$K1" "must belong to root" 'chown 1234 c4nary'; untouched file-foreign
 refuse_file file-group-writes "$K1" "only root may write it" 'chmod 620 c4nary'; untouched file-group-writes
 refuse_file file-others-write "$K1" "only root may write it" 'chmod 602 c4nary'; untouched file-others-write
