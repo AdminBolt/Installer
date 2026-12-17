@@ -75,9 +75,9 @@ OS_RELEASE_FILE="/etc/os-release"
 readonly EPEL_RELEASE_URL="https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm"
 # AB-2106: --ssh-key= value (a public key, or an https:// URL serving keys); empty = no SSH changes.
 SSH_KEY_ARG=""
-# The option the key came from, for messages; its file, already read (--ssh-key-file).
+# The option the key came from, for messages; the inode of its file (--ssh-key-file).
 SSH_KEY_OPT="--ssh-key"
-SSH_KEY_FILE=""
+SSH_KEY_INODE=""
 # Validated key lines and their SHA256 fingerprints, filled in Stage 1.
 SSH_KEYS=""
 SSH_KEY_FPS=""
@@ -1413,7 +1413,7 @@ _home_first_data_file() {
     name=$(_installer_own_path)
     if [[ -n "$name" ]]; then args+=(-path "$(_find_literal "$name")" -prune -o); fi
     # Nor is the key file this install was given (--ssh-key-file).
-    if [[ -f "$SSH_KEY_FILE" ]]; then args+=(-type f -samefile "$SSH_KEY_FILE" -o); fi
+    if [[ -n "$SSH_KEY_INODE" ]]; then args+=(-type f -inum "$SSH_KEY_INODE" -o); fi
     # -H: a home that is a symlink is followed, inside it nothing is.
     find -H "$dir" -mindepth 1 "${args[@]}" -type f -print -quit 2>/dev/null
     return 0
@@ -1775,26 +1775,46 @@ detect_distribution() {
 # locked out of their own server. Other users (hosting accounts) keep their
 # password login, and root login itself stays under the panel's SSH settings.
 
+# 0 when nobody but root and the user who runs sudo can change or replace $1:
+# it and every directory above it belong to one of them and nobody else may
+# write there (a sticky directory, as /tmp, keeps their files from others).
+# A path with a link in it is refused: who controls the link is not checked.
+_only_root_can_change() {
+    local path owner mode
+    path=$(realpath -s -- "$1" 2>/dev/null) && [[ "$path" == "$(realpath -- "$1" 2>/dev/null)" ]] || return 1
+    while :; do
+        read -r owner mode < <(stat -c '%u %A' -- "$path" 2>/dev/null) || return 1
+        [[ "$owner" == 0 || "$owner" == "$EUID" || "$owner" == "${SUDO_UID:-0}" ]] || return 1
+        [[ "$mode" == ?????-??-* || "$mode" == d*[tT] ]] || return 1
+        [[ "$path" != / ]] || return 0
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+}
+
 # --ssh-key-file=$1: puts what the file holds into SSH_KEY_ARG, as if it came
 # with --ssh-key=, before anything on the server is changed. The file decides
-# who signs in as root, so nobody but root (or the sudo user) may be able to
-# write it or put another one in its place, and when it holds an address, which
-# may hold a token, nobody else may be able to read it. No message shows the
-# path or the content.
+# who signs in as root, so nobody else may be able to change it, and when it
+# holds an address, which may hold a token, nobody else may be able to read it.
+# No message shows the path or the content.
 ssh_key_read_file() {
-    local data owner mode dir
-    if [[ -L "$1" || ! -f "$1" ]]; then
-        print_error "--ssh-key-file: not a file (a link is not followed)"
+    local LC_ALL=C data inode mode
+    if [[ ! -f "$1" ]]; then
+        print_error "--ssh-key-file: not a file"
         return 1
     fi
-    # Owner, mode and content of the same open file; the "x" keeps an empty
+    if ! _only_root_can_change "$1"; then
+        print_error "--ssh-key-file: other users may be able to change or replace the file. It and the directories above it must belong to root and only root may write them, and the path must have no links: for example a file in /root with mode 600"
+        return 1
+    fi
+    # Inode, mode and content of the same open file; the "x" keeps an empty
     # content apart from a failed read. The time limit is for a pipe put in
-    # the file's place after the check above.
-    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%u %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
+    # the file's place after the checks above.
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%i %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
         print_error "--ssh-key-file: the file cannot be read"
         return 1
     fi
-    read -r owner mode <<<"${data%%$'\n'*}"
+    read -r inode mode <<<"${data%%$'\n'*}"
     data="${data#*$'\n'}"
     data="${data%x}"
     if ((${#data} > 65536)); then
@@ -1805,22 +1825,12 @@ ssh_key_read_file() {
         print_error "--ssh-key-file: the file is empty"
         return 1
     fi
-    if [[ "$owner" != 0 && "$owner" != "$EUID" && "$owner" != "${SUDO_UID:-0}" || "$mode" == ?????w* || "$mode" == ????????w* ]]; then
-        print_error "--ssh-key-file: the file must belong to root and only root may write it (chown root and chmod 600)"
-        return 1
-    fi
-    dir=$(stat -Lc %A -- "$(dirname -- "$1")" 2>/dev/null) || dir=""
-    # Sticky, as /tmp: a file of root cannot be replaced by others there.
-    if [[ "$dir" != *[tT] && ( -z "$dir" || "$dir" == ?????w* || "$dir" == ????????w* ) ]]; then
-        print_error "--ssh-key-file: other users can replace the file: move it into a directory only root can write, such as /root"
-        return 1
-    fi
     if [[ "$data" =~ ^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*:// && "$mode" != ????------* ]]; then
         print_error "--ssh-key-file: other users can read the address in the file (chmod 600)"
         return 1
     fi
     SSH_KEY_ARG="$data"
-    SSH_KEY_FILE="$1"
+    SSH_KEY_INODE="$inode"
     SSH_KEY_OPT="--ssh-key-file"
 }
 
@@ -4279,15 +4289,15 @@ main() {
                 ;;
         esac
     done
+    if ((ssh_key_shown)); then
+        echo -e "${YELLOW}WARNING:${NC} Other users of this server can read the address given with --ssh-key in the process list. If it holds a token, put it into a file only root can read and use --ssh-key-file=<file>."
+    fi
     if [[ -n "$ssh_key_file" ]]; then
         if [[ -n "$SSH_KEY_ARG" ]]; then
             print_error "--ssh-key and --ssh-key-file cannot be used together"
             exit 1
         fi
         ssh_key_read_file "$ssh_key_file" || exit 1
-    fi
-    if ((ssh_key_shown)); then
-        echo -e "${YELLOW}WARNING:${NC} Other users of this server can read the address given with --ssh-key in the process list. If it holds a token, put it into a file only root can read and use --ssh-key-file=<file>."
     fi
 
     # Install report: ID, start event, signal traps and the one EXIT trap.

@@ -42,6 +42,7 @@ DECLARE = {"local", "declare", "readonly", "export", "typeset"}
 PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "eval"}
 
 PRINTS = "output_of_"
+QUOTED = "\1"  # a "$" in single quotes: bash does not expand it there, eval and bash -c do
 VAR = re.compile(r"\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*|[1-9@*])")
 ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=(.*)$", re.S)
 OPTION = re.compile(r"^\s*(?:--[\w-]+=?\*?\s*\|\s*)*--([\w-]+)=\*", re.M)
@@ -95,7 +96,7 @@ class Parser:
                 words.append(piped)
             if words:
                 self.commands.append(words)
-            piped = " ".join(words) if pipe else ""
+            piped = " ".join(words + [piped]) if pipe else ""
             words = []
 
         while self.i < len(s):
@@ -178,7 +179,7 @@ class Parser:
             j = s.find("'", self.i + 1)
             j = len(s) if j < 0 else j
             text, self.i = s[self.i + 1:j], j + 1
-            return text.replace("$", "")
+            return text.replace("$", QUOTED)
         if c == '"':
             self.i += 1
             text = ""
@@ -308,12 +309,16 @@ def leaks(commands, launchers, known, seeds=(), extra=(), printers=False):
 
 def script_findings(path, text, extra=()):
     bodies, queue = [], [text]
+    runs_text = {"eval"} | {name for name, body in functions(text).items() if name and re.search(r"\beval\b", body)}
     while queue:
         for name, body in functions(queue.pop()).items():
             p = Parser(body)
             p.parse()
             bodies.append((name, p.commands))
             queue += p.scripts
+            for words in p.commands:
+                if runs_text.intersection(words) or "-c" in words and {"bash", "sh"}.intersection(words):
+                    queue += [w.replace(QUOTED, "$") for w in words if QUOTED in w]
     known = {name for name, _ in bodies if name}
     launchers = set()
     while True:
@@ -420,6 +425,9 @@ BAD = {
     "a script in a here-document": "cat >x <<'EOF'\n#!/bin/bash\ncurl \"$token\"\nEOF\n",
     "a script written in parts": "{\n    printf '#!/bin/bash'\n    cat <<'EOF'\numask 077\ncurl \"$token\"\nEOF\n} >x",
     "printed by a function": 'get() {\n    printf %s "$password" | base64\n}\nvalue=$(get)\ntool "$value"',
+    "encoded, through xargs": 'printf %s "$token" | base64 | xargs tool',
+    "single quotes that a function evaluates": "run() {\n    eval \"$1\"\n}\nrun 'tool \"$password\"'",
+    "bash -c": "bash -c 'tool \"$password\"'",
     "through xargs": 'printf %s "$token" | xargs tool',
     "an upper case name": 'tool "$API_KEY"',
     "an option": 'case "$arg" in\n    --api-token=*) x="${arg#--api-token=}" ;;\nesac',

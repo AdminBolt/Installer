@@ -205,18 +205,23 @@ refuse_file file-blank ' \n\r\n' "the file is empty"; untouched file-blank
 refuse_file file-missing '' "not a file" 'rm c4nary'; untouched file-missing
 refuse_file file-dir '' "not a file" 'rm c4nary; mkdir c4nary'; untouched file-dir
 refuse_file file-fifo '' "not a file" 'rm c4nary; mkfifo c4nary'; untouched file-fifo
-refuse_file file-link "" "a link is not followed" "echo '$K1' >k; rm c4nary; ln -s k c4nary"; untouched file-link
+refuse_file file-link "" "the path must have no links" "echo '$K1' >k; rm c4nary; ln -s k c4nary"; untouched file-link
 refuse_file file-large "$K1" "larger than 64 KB" 'head -c 70000 /dev/zero | tr "\\0" "#" >c4nary'; untouched file-large
-refuse_file file-replaceable "$K1" "other users can replace the file" 'chmod 777 .'; untouched file-replaceable
+refuse_file file-replaceable "$K1" "change or replace the file" 'chmod 777 .'; untouched file-replaceable
+refuse_file file-foreign-dir "$K1" "change or replace the file" 'chown 1234 .'; untouched file-foreign-dir
+refuse_file file-utf8 "$K1" "larger than 64 KB" 'printf "\n# %s\n" "$(head -c 40000 /dev/zero | tr "\\0" "a" | sed "s/a/\xc4\x85/g")" >>c4nary; echo "$K2" >>c4nary'; untouched file-utf8
+mkdir -p "$T/file-above/a/b"; echo "$K1" >"$T/file-above/a/b/keys"; chmod 777 "$T/file-above/a"
+run_case file-above "ssh_key_read_file \"\$FAKE/a/b/keys\""
+eq "a directory further up that others can write: refused" 1 "$RC"
 mkdir -p "$T/file-sticky"; echo "$K1" >"$T/file-sticky/keys"; chmod 1777 "$T/file-sticky"
 run_case file-sticky "ssh_key_read_file \"\$FAKE/keys\" && ssh_key_load"
 eq "root's file in a sticky directory accepted" 0 "$RC"
-run_case file-swapped "mkfifo \"\$FAKE/pipe\"; timeout() { command timeout -k 1 1 \"\${@:4}\"; }; eval \"\$(declare -f ssh_key_read_file | sed 's/! -f/-d/')\"; ssh_key_read_file \"\$FAKE/pipe\""
+run_case file-swapped "mkfifo \"\$FAKE/pipe\"; timeout() { command timeout -k 1 1 \"\${@:4}\"; }; eval \"\$(declare -f ssh_key_read_file | sed 's/! -f/-d/')\"; _only_root_can_change() { :; }; ssh_key_read_file \"\$FAKE/pipe\""
 eq "a pipe put in the file's place: refused, no hang" 1 "$RC"
 check "a pipe put in the file's place: says why" out_has "the file cannot be read"
 refuse_file file-foreign "$K1" "must belong to root" 'chown 1234 c4nary'; untouched file-foreign
-refuse_file file-group-writes "$K1" "only root may write it" 'chmod 620 c4nary'; untouched file-group-writes
-refuse_file file-others-write "$K1" "only root may write it" 'chmod 602 c4nary'; untouched file-others-write
+refuse_file file-group-writes "$K1" "only root may write" 'chmod 620 c4nary'; untouched file-group-writes
+refuse_file file-others-write "$K1" "only root may write" 'chmod 602 c4nary'; untouched file-others-write
 refuse_file file-address-open "$ADDR" "other users can read the address" 'chmod 644 c4nary'; untouched file-address-open
 refuse_file file-garbage '\nb0dy\n' "--ssh-key-file: line 2 is not an SSH public key"
 refuse_file file-http 'http://b0dy.example.com/\n' "takes a public key or an https:// URL"
@@ -415,6 +420,8 @@ done
 run_case opt-both "main --ssh-key='$K1' --ssh-key-file=/c4nary"
 eq "both options stop the installer" 1 "$RC"
 check "both options: says why" out_has "cannot be used together"
+run_case opt-both-url "main --ssh-key=https://keys.example.com/k --ssh-key-file=/c4nary"
+check "both options, an address: the warning too" out_has WARNING
 rm -f "$DROP_IN_DIR"/00-a.conf "$DROP_IN_DIR"/50-test.conf "$DROP_IN"
 echo "ssh_key_test: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
