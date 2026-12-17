@@ -35,7 +35,7 @@ cat >"$T/bin/curl" <<'EOF'
 printf '%s\n' "$@" >>"$FAKE/curl.argv"
 # Like curl, the configuration comes from stdin only when asked for.
 case " $* " in *" -K - "*) cat >"$FAKE/curl.stdin" ;; esac
-[[ ! -e "$FAKE/curl_real" ]] || exec "$REAL_CURL" "$@" <"$FAKE/curl.stdin"
+[[ ! -e "$FAKE/curl_real" || " $* " != *" -K - "* ]] || exec "$REAL_CURL" "$@" <"$FAKE/curl.stdin"
 echo "curl: (22) error for $(cat "$FAKE/curl.stdin")" >&2
 cat "$FAKE/curl_body" 2>/dev/null
 exit "$(cat "$FAKE/curl_rc" 2>/dev/null || echo 0)"
@@ -51,7 +51,7 @@ echo "$*" >>"$FAKE/journalctl.args"
 cat "$FAKE/auth.log" 2>/dev/null
 EOF
 # The other programs the key passes through run as they are; their arguments are recorded.
-for p in ssh-keygen awk cat stat mktemp rm realpath find sed grep date tr; do
+for p in ssh-keygen awk cat stat mktemp rm realpath find sed grep date tr head dirname timeout bash; do
     printf '#!/bin/bash\n[[ -z "${FAKE:-}" ]] || printf "%%s\\n" "$@" >>"$FAKE/helpers.argv"\nexec %s "$@"\n' "$(command -v "$p")" >"$T/bin/$p"
 done
 chmod +x "$T/bin/"*
@@ -130,9 +130,10 @@ CONF='url = "https://keys.example.com/k?t=c4n\"ary\\33&05"'
 # cut down to its key check, with the same report around it.
 RUN="stage_prerequisites() { report_step_start parse_arguments; ssh_key_load || { report_fail parse_arguments invalid_argument; exit 1; }; printf 'FPS=%s' \"\$SSH_KEY_FPS\"; exit 0; }
 REPORT_DIR=\"\$FAKE/spool\" REPORT_UNIT_DIR=\"\$FAKE/units\" REPORT_SENDER=\"\$FAKE/send\" REPORT_MARKER=\"\$FAKE/marker\"
-main --no-telemetry"
+main"
 clean() { # the address and what it returned are nowhere but on curl's stdin
     check "$1: programs were recorded" test -s "$FAKE/helpers.argv"
+    check "$1: the install report was on" test -n "$(find "$FAKE/spool" -name "*.json")"
     check "$1: no part of the address or the answer in the arguments of a program" test -z "$(grep -aE 'c4n|keys\.example|b0dy' "$FAKE/curl.argv" "$FAKE/helpers.argv")"
     check "$1: nothing of the address or the answer on screen or in a file" test -z "$(grep -raElE 'c4n|keys\.example|b0dy' "$FAKE" | grep -vE '/(url|curl_body|curl.stdin)$')"
     eq "$1: address on stdin" "$CONF" "$(cat "$FAKE/curl.stdin")"
@@ -168,6 +169,9 @@ for from in arg file; do
     done
 done
 run_case warn-early "stage_prerequisites() { echo STAGE1; exit 1; }; main --no-telemetry --ssh-key=https://keys.example.com/k"
+run_case warn-first "stage_prerequisites() { exit 0; }; main --no-telemetry --ssh-key=https://keys.example.com/k --ssh-key='$K1'"
+check "an address replaced by a later --ssh-key: still a warning" out_has WARNING
+FAKE="$T/warn-early"
 check "the warning comes before any check of Stage 1 can stop the install" test "$(grep -aoE 'WARNING|STAGE1' "$FAKE/out" | head -n 1)" == WARNING
 
 mkdir -p "$T/file-keys"; printf '# keys\n%s\r\n\n%s\n' "$K1 a://b" "$K2" >"$T/file-keys/keys"; chmod 644 "$T/file-keys/keys"
@@ -201,6 +205,12 @@ refuse_file file-blank ' \n\r\n' "the file is empty"; untouched file-blank
 refuse_file file-missing '' "not a file" 'rm c4nary'; untouched file-missing
 refuse_file file-dir '' "not a file" 'rm c4nary; mkdir c4nary'; untouched file-dir
 refuse_file file-fifo '' "not a file" 'rm c4nary; mkfifo c4nary'; untouched file-fifo
+refuse_file file-link "" "a link is not followed" "echo '$K1' >k; rm c4nary; ln -s k c4nary"; untouched file-link
+refuse_file file-large "$K1" "larger than 64 KB" 'head -c 70000 /dev/zero | tr "\\0" "#" >c4nary'; untouched file-large
+refuse_file file-replaceable "$K1" "other users can replace the file" 'chmod 777 .'; untouched file-replaceable
+mkdir -p "$T/file-sticky"; echo "$K1" >"$T/file-sticky/keys"; chmod 1777 "$T/file-sticky"
+run_case file-sticky "ssh_key_read_file \"\$FAKE/keys\" && ssh_key_load"
+eq "root's file in a sticky directory accepted" 0 "$RC"
 run_case file-swapped "mkfifo \"\$FAKE/pipe\"; timeout() { command timeout -k 1 1 \"\${@:4}\"; }; eval \"\$(declare -f ssh_key_read_file | sed 's/! -f/-d/')\"; ssh_key_read_file \"\$FAKE/pipe\""
 eq "a pipe put in the file's place: refused, no hang" 1 "$RC"
 check "a pipe put in the file's place: says why" out_has "the file cannot be read"

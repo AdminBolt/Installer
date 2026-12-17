@@ -1413,9 +1413,7 @@ _home_first_data_file() {
     name=$(_installer_own_path)
     if [[ -n "$name" ]]; then args+=(-path "$(_find_literal "$name")" -prune -o); fi
     # Nor is the key file this install was given (--ssh-key-file).
-    if [[ -n "$SSH_KEY_FILE" ]] && name=$(realpath -- "$SSH_KEY_FILE" 2>/dev/null); then
-        args+=(-path "$(_find_literal "$name")" -prune -o)
-    fi
+    if [[ -f "$SSH_KEY_FILE" ]]; then args+=(-type f -samefile "$SSH_KEY_FILE" -o); fi
     # -H: a home that is a symlink is followed, inside it nothing is.
     find -H "$dir" -mindepth 1 "${args[@]}" -type f -print -quit 2>/dev/null
     return 0
@@ -1780,30 +1778,41 @@ detect_distribution() {
 # --ssh-key-file=$1: puts what the file holds into SSH_KEY_ARG, as if it came
 # with --ssh-key=, before anything on the server is changed. The file decides
 # who signs in as root, so nobody but root (or the sudo user) may be able to
-# write it, and when it holds an address, which may hold a token, nobody else
-# may be able to read it. No message shows the path or the content.
+# write it or put another one in its place, and when it holds an address, which
+# may hold a token, nobody else may be able to read it. No message shows the
+# path or the content.
 ssh_key_read_file() {
-    local data owner mode
-    if [[ ! -f "$1" ]]; then
-        print_error "--ssh-key-file: not a file"
+    local data owner mode dir
+    if [[ -L "$1" || ! -f "$1" ]]; then
+        print_error "--ssh-key-file: not a file (a link is not followed)"
         return 1
     fi
     # Owner, mode and content of the same open file; the "x" keeps an empty
     # content apart from a failed read. The time limit is for a pipe put in
     # the file's place after the check above.
-    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%u %A" /dev/stdin && cat && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%u %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
         print_error "--ssh-key-file: the file cannot be read"
         return 1
     fi
     read -r owner mode <<<"${data%%$'\n'*}"
     data="${data#*$'\n'}"
     data="${data%x}"
+    if ((${#data} > 65536)); then
+        print_error "--ssh-key-file: the file is larger than 64 KB"
+        return 1
+    fi
     if [[ -z "${data//[[:space:]]/}" ]]; then
         print_error "--ssh-key-file: the file is empty"
         return 1
     fi
     if [[ "$owner" != 0 && "$owner" != "$EUID" && "$owner" != "${SUDO_UID:-0}" || "$mode" == ?????w* || "$mode" == ????????w* ]]; then
         print_error "--ssh-key-file: the file must belong to root and only root may write it (chown root and chmod 600)"
+        return 1
+    fi
+    dir=$(stat -Lc %A -- "$(dirname -- "$1")" 2>/dev/null) || dir=""
+    # Sticky, as /tmp: a file of root cannot be replaced by others there.
+    if [[ "$dir" != *[tT] && ( -z "$dir" || "$dir" == ?????w* || "$dir" == ????????w* ) ]]; then
+        print_error "--ssh-key-file: other users can replace the file: move it into a directory only root can write, such as /root"
         return 1
     fi
     if [[ "$data" =~ ^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*:// && "$mode" != ????------* ]]; then
@@ -4164,7 +4173,7 @@ main() {
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
-    local ssh_key_file=""
+    local ssh_key_file="" ssh_key_shown=0
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4250,6 +4259,7 @@ main() {
                 ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
+                if [[ "$SSH_KEY_ARG" == *://* ]]; then ssh_key_shown=1; fi
                 if [[ -z "$SSH_KEY_ARG" ]]; then
                     print_error "--ssh-key= needs a public key or an https:// URL"
                     print_usage
@@ -4275,7 +4285,8 @@ main() {
             exit 1
         fi
         ssh_key_read_file "$ssh_key_file" || exit 1
-    elif [[ "$SSH_KEY_ARG" == *://* ]]; then
+    fi
+    if ((ssh_key_shown)); then
         echo -e "${YELLOW}WARNING:${NC} Other users of this server can read the address given with --ssh-key in the process list. If it holds a token, put it into a file only root can read and use --ssh-key-file=<file>."
     fi
 

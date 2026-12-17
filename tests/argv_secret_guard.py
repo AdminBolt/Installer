@@ -41,12 +41,15 @@ DECLARE = {"local", "declare", "readonly", "export", "typeset"}
 # Words before a command that leave it a command.
 PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "eval"}
 
+PRINTS = "output_of_"
 VAR = re.compile(r"\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*|[1-9@*])")
 ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=(.*)$", re.S)
 OPTION = re.compile(r"^\s*(?:--[\w-]+=?\*?\s*\|\s*)*--([\w-]+)=\*", re.M)
 
 
 def secret_name(name):
+    if name.startswith(PRINTS):
+        return False
     if SECRET_NAMES.search(name):
         return True
     if name in ("PWD", "OLDPWD"):
@@ -72,6 +75,7 @@ class Parser:
     def parse(self, end=""):
         """Reads commands up to the character end; returns the text of them all."""
         s, words, word, seen = self.s, [], None, []
+        piped = ""  # what the command before a "|" was given
         redirect = False
 
         def finish_word():
@@ -84,11 +88,14 @@ class Parser:
                 seen.append(word)
             word = None
 
-        def finish():
-            nonlocal words
+        def finish(pipe=False):
+            nonlocal words, piped
             finish_word()
+            if "xargs" in words:  # makes arguments of what it reads
+                words.append(piped)
             if words:
                 self.commands.append(words)
+            piped = " ".join(words) if pipe else ""
             words = []
 
         while self.i < len(s):
@@ -149,7 +156,7 @@ class Parser:
                 words.append("((")
                 self.i += 2
             elif c in ";|&()":
-                finish()
+                finish(c == "|")
                 self.i += 1
             else:
                 word = (word or "") + c
@@ -197,7 +204,11 @@ class Parser:
             return self.braces("(", ")")
         if s.startswith("$(", self.i):
             self.i += 2
-            return " ".join("${%s}" % v for v in VAR.findall(self.parse(")")))
+            first = len(self.commands)
+            names = VAR.findall(self.parse(")"))
+            # What a function of the script prints: see printers in script_findings.
+            names += [PRINTS + w for words in self.commands[first:] for w in words if re.match(r"^\w+$", w)]
+            return " ".join("${%s}" % name for name in names)
         if s.startswith("${", self.i):
             return self.braces("{", "}")
         self.i += 1
@@ -257,7 +268,7 @@ def functions(text):
     return parts
 
 
-def leaks(commands, launchers, known, seeds=(), extra=()):
+def leaks(commands, launchers, known, seeds=(), extra=(), printers=False):
     """The (variable, program) pairs of commands with a secret argument: one of
     seeds, or without them one with a secret name or in extra."""
     tainted = set(seeds) | set(extra)
@@ -285,11 +296,11 @@ def leaks(commands, launchers, known, seeds=(), extra=()):
                     if not m:
                         break
                     words.pop(0)
-            if not last or not words or words[0] in BUILTINS or words[0] in known and words[0] not in launchers:
+            if not last or not words or words[0] in BUILTINS and not printers or words[0] in known and words[0] not in launchers:
                 continue
             for w in words:
                 name = secret(w)
-                if name:
+                if name and (not printers or words[0] in launchers):
                     found.append((name, words[0]))
                     break
     return found
@@ -310,6 +321,13 @@ def script_findings(path, text, extra=()):
         if more <= launchers:
             break
         launchers |= more
+    # A function that prints a secret hands it to whoever reads its output.
+    extra, before = set(extra), -1
+    while len(extra) != before:
+        before = len(extra)
+        for name, commands in bodies:
+            if name and leaks(commands, {"printf", "echo", "cat"}, known, extra=extra, printers=True):
+                extra.add(PRINTS + name)
     found = []
     for name, commands in bodies:
         for variable, program in leaks(commands, launchers, known, extra=extra):
@@ -335,6 +353,8 @@ def workflow_findings(path, text):
             while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > len(m.group(1))):
                 script += lines[i] + "\n"
                 i += 1
+        if len(script) > 1 and script[0] == script[-1] and script[0] in "'\"":  # YAML's own quotes
+            script = script[1:-1].replace("''", "'") if script[0] == "'" else script[1:-1].replace('\\"', '"')
         # GitHub puts the value into the script before bash sees it.
         if re.search(r"\$\{\{[^}]*(\bsecrets\.|\bgithub\.token\b)", script):
             found.append("%s: a secrets expression in a run step" % path)
@@ -399,6 +419,8 @@ BAD = {
     "an environment prefix does not hide it": 'LC_ALL=C curl "$token"',
     "a script in a here-document": "cat >x <<'EOF'\n#!/bin/bash\ncurl \"$token\"\nEOF\n",
     "a script written in parts": "{\n    printf '#!/bin/bash'\n    cat <<'EOF'\numask 077\ncurl \"$token\"\nEOF\n} >x",
+    "printed by a function": 'get() {\n    printf %s "$password" | base64\n}\nvalue=$(get)\ntool "$value"',
+    "through xargs": 'printf %s "$token" | xargs tool',
     "an upper case name": 'tool "$API_KEY"',
     "an option": 'case "$arg" in\n    --api-token=*) x="${arg#--api-token=}" ;;\nesac',
 }
@@ -426,6 +448,9 @@ def check_guard():
         if script_findings("x.sh", script):
             problems.append("guard: %s: found %s" % (name, script_findings("x.sh", script)))
     step = "steps:\n  - name: x\n    env:\n      T: ${{ secrets.T }}\n    run: |\n      %s\n  - run: true\n"
+    got = workflow_findings("x.yml", "steps:\n  - run: 'tool \"$TOKEN\"'\n")
+    if len(got) != 1:
+        problems.append("guard: a quoted run step: want 1, got %s" % got)
     for script, want in (('curl "${{ secrets.T }}"', 1), ('curl "$GH_TOKEN"', 1), ('curl "$(printf %s "$T" | base64)"', 1), ('printf %s "$GH_TOKEN" | x', 0)):
         got = workflow_findings("x.yml", step.replace("%s", script, 1))
         if len(got) != want:
@@ -437,5 +462,5 @@ if __name__ == "__main__":
     failed = check_guard() + check_repository()
     for problem in failed:
         print("FAIL: " + problem)
-    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 4, len(failed)))
+    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 5, len(failed)))
     sys.exit(1 if failed else 0)
