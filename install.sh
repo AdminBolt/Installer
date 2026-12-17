@@ -75,7 +75,7 @@ OS_RELEASE_FILE="/etc/os-release"
 readonly EPEL_RELEASE_URL="https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm"
 # AB-2106: --ssh-key= value (a public key, or an https:// URL serving keys); empty = no SSH changes.
 SSH_KEY_ARG=""
-# The option the key came from, for messages; the inode of its file (--ssh-key-file).
+# The option the key came from, for messages; device:inode of its file (--ssh-key-file).
 SSH_KEY_OPT="--ssh-key"
 SSH_KEY_INODE=""
 # Validated key lines and their SHA256 fingerprints, filled in Stage 1.
@@ -1413,7 +1413,9 @@ _home_first_data_file() {
     name=$(_installer_own_path)
     if [[ -n "$name" ]]; then args+=(-path "$(_find_literal "$name")" -prune -o); fi
     # Nor is the key file this install was given (--ssh-key-file).
-    if [[ -n "$SSH_KEY_INODE" ]]; then args+=(-type f -inum "$SSH_KEY_INODE" -o); fi
+    if [[ -n "$SSH_KEY_INODE" && "${SSH_KEY_INODE%:*}" == "$(stat -Lc %d -- "$dir" 2>/dev/null)" ]]; then
+        args+=(-type f -inum "${SSH_KEY_INODE#*:}" -o)
+    fi
     # -H: a home that is a symlink is followed, inside it nothing is.
     find -H "$dir" -mindepth 1 "${args[@]}" -type f -print -quit 2>/dev/null
     return 0
@@ -1810,7 +1812,7 @@ ssh_key_read_file() {
     # Inode, mode and content of the same open file; the "x" keeps an empty
     # content apart from a failed read. The time limit is for a pipe put in
     # the file's place after the checks above.
-    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%i %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%d:%i %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
         print_error "--ssh-key-file: the file cannot be read"
         return 1
     fi

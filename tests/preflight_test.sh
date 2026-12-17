@@ -140,15 +140,17 @@ CHILD_INSTALL_SH="$S/home/linuxuser/install.sh" run 'existing_server_findings'
 eq "install.sh downloaded into the cloud user's home: no findings" "STEP= REASON=" "$OUT"
 new_server key_file
 echo key >"$S/home/linuxuser/key.pub"
-run "SSH_KEY_INODE=$(stat -Lc %i "$S/home/linuxuser/key.pub"); existing_server_findings"
+run "SSH_KEY_INODE=$(stat -Lc %d:%i "$S/home/linuxuser/key.pub"); existing_server_findings"
 eq "the --ssh-key-file file in the cloud user's home: no findings" "STEP= REASON=" "$OUT"
 mv "$S/home/linuxuser" "$S/realhome"; ln -s "$S/realhome" "$S/home/linuxuser"
-run "SSH_KEY_INODE=$(stat -Lc %i "$S/home/linuxuser/key.pub"); existing_server_findings"
+run "SSH_KEY_INODE=$(stat -Lc %d:%i "$S/home/linuxuser/key.pub"); existing_server_findings"
 eq "the same in a home that is a link: no findings" "STEP= REASON=" "$OUT"
 echo data >"$S/realhome/site.sql"
-run "SSH_KEY_INODE=$(stat -Lc %i "$S/home/linuxuser/key.pub"); existing_server_findings"
+run "SSH_KEY_INODE=$(stat -Lc %d:%i "$S/home/linuxuser/key.pub"); existing_server_findings"
 has "a file beside the key file still counts" "user linuxuser (uid 1000) has files" "$OUT"
 rm "$S/realhome/site.sql"
+run "SSH_KEY_INODE=1:$(stat -Lc %i "$S/home/linuxuser/key.pub"); existing_server_findings"
+has "the same inode number on another file system still counts" "user linuxuser (uid 1000) has files" "$OUT"
 run 'existing_server_findings'
 has "the same file without the option still counts" "user linuxuser (uid 1000) has files" "$OUT"
 new_server sudo_clone

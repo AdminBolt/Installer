@@ -42,7 +42,11 @@ DECLARE = {"local", "declare", "readonly", "export", "typeset"}
 PREFIXES = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "time", "command", "builtin", "exec", "eval"}
 
 PRINTS = "output_of_"
+STORED = PRINTS + "stored_secret"  # what a program read from where a secret is kept
+READERS = {"cat", "head", "tail", "sed", "awk", "grep", "cut", "tr", "jq", "base64"}
+HERE = "\2"  # before the here-string of a read
 QUOTED = "\1"  # a "$" in single quotes: bash does not expand it there, eval and bash -c do
+ACTIONS_SECRET = r"\$\{\{[^}]*(?:\bsecrets\b|\bgithub\.token\b)"
 VAR = re.compile(r"\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*|[1-9@*])")
 ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=(.*)$", re.S)
 OPTION = re.compile(r"^\s*(?:--[\w-]+=?\*?\s*\|\s*)*--([\w-]+)=\*", re.M)
@@ -50,13 +54,19 @@ OPTION = re.compile(r"^\s*(?:--[\w-]+=?\*?\s*\|\s*)*--([\w-]+)=\*", re.M)
 
 def secret_name(name):
     if name.startswith(PRINTS):
-        return False
+        return name == STORED
     if SECRET_NAMES.search(name):
         return True
     if name in ("PWD", "OLDPWD"):
         return False
     words = re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower().replace("-", "_").split("_")
     return words[-1] not in HARMLESS_ENDS and any(w.rstrip("0123456789") in SECRET_WORDS for w in words)
+
+
+def kept_secret(name):
+    """$password_file holds a secret although its name is none."""
+    words = name.split("_")
+    return len(words) > 1 and words[-1].lower() in HARMLESS_ENDS - {"note", "re", "given", "len", "count"} and secret_name("_".join(words[:-1]))
 
 
 class Parser:
@@ -83,6 +93,8 @@ class Parser:
             nonlocal word, redirect
             if word is not None:
                 if redirect:
+                    if redirect == "<<<" and "read" in words:
+                        words.append(HERE + word)
                     redirect = False
                 else:
                     words.append(word)
@@ -146,7 +158,7 @@ class Parser:
                     self.heredocs.append((m.group(2), bool(m.group(1))))
                     self.i = m.end()
                 else:
-                    redirect = True
+                    redirect = m.group()
             elif c == "&" and s[self.i + 1:self.i + 2] == ">":
                 finish_word()
                 self.i += 1
@@ -208,7 +220,11 @@ class Parser:
             first = len(self.commands)
             names = VAR.findall(self.parse(")"))
             # What a function of the script prints: see printers in script_findings.
-            names += [PRINTS + w for words in self.commands[first:] for w in words if re.match(r"^\w+$", w)]
+            inner = self.commands[first:]
+            if any(secret_name(w) for words in inner for w in words[1:] if re.match(r"^\w+$", w)) or \
+                    (not inner or any(READERS.intersection(words) for words in inner)) and any(kept_secret(n) for n in names):
+                names.append(STORED)
+            names += [PRINTS + w for words in inner for w in words if re.match(r"^\w+$", w)]
             return " ".join("${%s}" % name for name in names)
         if s.startswith("${", self.i):
             return self.braces("{", "}")
@@ -288,6 +304,10 @@ def leaks(commands, launchers, known, seeds=(), extra=(), printers=False):
                 words.pop(0)
             if words[:1] == ["for"] and len(words) > 3 and secret(" ".join(words[3:])):
                 tainted.add(words[1])
+            if words[:2] == ["printf", "-v"] and secret(" ".join(words[3:])):
+                tainted.add(words[2])
+            if words[:1] == ["read"] and any(w.startswith(HERE) and secret(w) for w in words):
+                tainted.update(w for w in words[1:] if re.match(r"^[A-Za-z_]\w*$", w))
             declares = bool(words) and words[0] in DECLARE
             for w in words[1:] if declares else words[:]:
                 m = ASSIGN.match(w)
@@ -346,7 +366,7 @@ def script_findings(path, text, extra=()):
 def workflow_findings(path, text):
     found, lines, i = [], text.split("\n"), 0
     # An environment variable made from a secret is one, whatever its name.
-    extra = re.findall(r"(?m)^\s*(?:- )?([A-Za-z_]\w*):.*\$\{\{[^}]*(?:\bsecrets\.|\bgithub\.token\b)", text)
+    extra = re.findall(r"(?m)^\s*(?:- )?([A-Za-z_]\w*):.*" + ACTIONS_SECRET, text)
     while i < len(lines):
         m = re.match(r"^(\s*(?:- )?)run:\s*(.*)$", lines[i])
         i += 1
@@ -361,7 +381,8 @@ def workflow_findings(path, text):
         if len(script) > 1 and script[0] == script[-1] and script[0] in "'\"":  # YAML's own quotes
             script = script[1:-1].replace("''", "'") if script[0] == "'" else script[1:-1].replace('\\"', '"')
         # GitHub puts the value into the script before bash sees it.
-        if re.search(r"\$\{\{[^}]*(\bsecrets\.|\bgithub\.token\b)", script):
+        if re.search(ACTIONS_SECRET, script) or \
+                any(n in extra or secret_name(n) for n in re.findall(r"\$\{\{[^}]*\benv\.(\w+)", script)):
             found.append("%s: a secrets expression in a run step" % path)
         script = re.sub(r"\$\{\{.*?\}\}", "x", script)
         found += script_findings(path, re.sub(r"(?m)^ +", "", script), extra)
@@ -428,6 +449,11 @@ BAD = {
     "encoded, through xargs": 'printf %s "$token" | base64 | xargs tool',
     "single quotes that a function evaluates": "run() {\n    eval \"$1\"\n}\nrun 'tool \"$password\"'",
     "bash -c": "bash -c 'tool \"$password\"'",
+    "read from its file": 'curl -H "Authorization: Bearer $(cat "$token_file")" https://example.com',
+    "read from its file by bash": 'mysql "-p$(<"$password_file")"',
+    "read by a function": 'ini() { awk x "$1"; }\nmysqladmin -p"$(ini "$CNF" client password)" ping',
+    "printf -v": "printf -v auth 'Basic %s' \"$token\"\ncurl -H \"$auth\" https://example.com",
+    "read from a here-string": 'read -r value <<<"$token"\ncurl "$value"',
     "through xargs": 'printf %s "$token" | xargs tool',
     "an upper case name": 'tool "$API_KEY"',
     "an option": 'case "$arg" in\n    --api-token=*) x="${arg#--api-token=}" ;;\nesac',
@@ -459,7 +485,7 @@ def check_guard():
     got = workflow_findings("x.yml", "steps:\n  - run: 'tool \"$TOKEN\"'\n")
     if len(got) != 1:
         problems.append("guard: a quoted run step: want 1, got %s" % got)
-    for script, want in (('curl "${{ secrets.T }}"', 1), ('curl "$GH_TOKEN"', 1), ('curl "$(printf %s "$T" | base64)"', 1), ('printf %s "$GH_TOKEN" | x', 0)):
+    for script, want in (('curl "${{ secrets.T }}"', 1), ('curl "${{ secrets[\'T\'] }}"', 1), ('curl "${{ env.T }}"', 1), ('curl "${{ env.CHANNEL }}"', 0), ('curl "$GH_TOKEN"', 1), ('curl "$(printf %s "$T" | base64)"', 1), ('printf %s "$GH_TOKEN" | x', 0)):
         got = workflow_findings("x.yml", step.replace("%s", script, 1))
         if len(got) != want:
             problems.append("guard: workflow step %s: want %d, got %s" % (script, want, got))
@@ -470,5 +496,5 @@ if __name__ == "__main__":
     failed = check_guard() + check_repository()
     for problem in failed:
         print("FAIL: " + problem)
-    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 5, len(failed)))
+    print("argv_secret_guard: %d cases and the repository checked, %d problems" % (len(BAD) + len(GOOD) + 8, len(failed)))
     sys.exit(1 if failed else 0)
