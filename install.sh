@@ -177,6 +177,24 @@ source_repo_segment() {
 REPO_PACKAGE="bolt-repo-1.0.7-1"
 
 print_error() { echo -e "${RED}ERROR:${NC} $1" >&2; }
+# AB-3315: the one place the installer makes a per-server secret or
+# identifier. <id> must be an entry of bolt-agent's identity list
+# (identity/items.tsv; SERVER_SECRET_ITEMS is its copy), so bolt-identity
+# knows the value and replaces it on a cloned server. Prints <bytes> random
+# bytes (8..64, default 32) as lowercase hex; returns 1 when no random value
+# could be read.
+SERVER_SECRET_ITEMS="agent.token panel.app_key local_api.signature ssh.host_keys tls.server_key tls.ip_ca database.root_password postfix.srs_secret pdns.api_key roundcube.des_key webmail.route_api_key phpmyadmin.blowfish_secret mail.system_passwords litespeed.webadmin_password panel.api_keys mail.dkim_key hub.id hub.managed_by hub.node_credentials dns.tsig ssh.client_keys ai_hub.registration mcp.access licence acme.account backup.repositories machine_id bolt.server_id bolt.install_id"
+server_secret() {
+    local id=$1 bytes=${2:-32} hex
+    [[ " $SERVER_SECRET_ITEMS " == *" $id "* ]] || { echo "server_secret: $id is not on the identity list" >&2; return 1; }
+    if [[ ! "$bytes" =~ ^[0-9]+$ ]] || ((bytes < 8 || bytes > 64)); then
+        echo "server_secret: bytes must be 8..64" >&2
+        return 1
+    fi
+    hex=$(od -An -N"$bytes" -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [[ ${#hex} -eq $((bytes * 2)) && "$hex" =~ ^[0-9a-f]+$ ]] || return 1
+    printf '%s' "$hex"
+}
 # A value the user typed, made safe to show in a message: cut to 40
 # characters, anything unprintable as "?". Print the result with %s, never
 # through print_error or echo -e, so escape sequences are not interpreted.
@@ -435,8 +453,7 @@ _report_new_uuid() {
     local u="" h v
     [[ -r "$REPORT_UUID_FILE" ]] && u=$(tr 'A-F' 'a-f' <"$REPORT_UUID_FILE" 2>/dev/null)
     if ! _report_valid_uuid "$u"; then
-        h=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
-        [[ "$h" =~ ^[0-9a-f]{32}$ ]] || return 1
+        h=$(server_secret bolt.install_id 16) || return 1
         v=$(printf '%02x' $(((0x${h:16:2} & 0x3f) | 0x80)))
         u="${h:0:8}-${h:8:4}-4${h:13:3}-${v}${h:18:2}-${h:20:12}"
     fi
@@ -3597,7 +3614,7 @@ install_mysql_engine() {
         waited=$((waited + 1))
     done
     # Hex only: nothing in it needs quoting in SQL or in an option file.
-    password=$(od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    password=$(server_secret database.root_password 24) || password=""
     [[ "$password" =~ ^[0-9a-f]{48}$ ]] || mysql_engine_failed "no random password could be made"
     # The new login is on disk (0600, next to ROOT_MY_CNF) and the old file
     # is kept before root's password changes, so the password is never only
