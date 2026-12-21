@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Tests for invalid --source, --mariadb-version and --email values in
-# install.sh (AB-2282): the value in the error message is cut to 40
+# install.sh (AB-2282), and for value options given with a space instead of
+# "=" (AB-4554): the value in the error message is cut to 40
 # characters, anything unprintable is shown as "?", and escape sequences -
 # raw or typed as text like \e[31m - are never interpreted. No network, no
 # root: Stage 1 is replaced by a stub and install.sh is loaded with
@@ -62,6 +63,30 @@ EOF
     SHOWN=${line% (*}
 }
 
+# $1 a name for the run, the rest the arguments of main. Runs the real main
+# up to the Stage 1 stub, like run_flag; stdout goes to $D/out, stderr to
+# $D/err. Sets STARTED to yes when the install got to Stage 1.
+run_args() {
+    D="$T/args-$1"
+    shift
+    rm -rf "$D"
+    mkdir -p "$D"
+    cat >"$D/child.sh" <<EOF
+ADMINBOLT_INSTALL_SOURCE_ONLY=1
+. "$INSTALL_SH"
+REPORT_DIR="$D/spool"
+REPORT_UNIT_DIR="$D/units"
+REPORT_SENDER="$D/libexec/send"
+REPORT_MARKER="$D/install-marker"
+REPORT_EUID=0
+stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
+main --no-telemetry $(printf '%q ' "$@")
+EOF
+    (cd "$D" && "$BASH" child.sh >"$D/out" 2>"$D/err")
+    RC=$?
+    STARTED=$(grep -q REACHED-STAGE1 "$D/out" && echo yes || echo no)
+}
+
 # The closest UTF-8 locale this machine has, for the U+202E case.
 UTF8_LC=
 for l in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
@@ -113,6 +138,27 @@ eq "--database= (empty): refused, exit 1, install not started" "1 no" \
 run_flag mariadb-version "11.4"
 eq "--mariadb-version=11.4: accepted, the install starts" "0 yes" \
     "$RC $(grep -q REACHED-STAGE1 "$D/out" && echo yes || echo no)"
+
+# AB-4554: a value option given with a space instead of "=" dropped the
+# option and its value without a word, so "--ssh-key <key>" installed a
+# server without the key that was asked for.
+echo "# a value after a space instead of \"=\""
+run_args ssh-key-apart --ssh-key "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample admin"
+eq "--ssh-key <key>: refused, exit 1, install not started" "1 no" "$RC $STARTED"
+eq "--ssh-key <key>: says why" 'Unknown option --ssh-key (the value goes in the same argument, after "=": --ssh-key=<value>)' \
+    "$(grep -a -o 'Unknown option [^[:cntrl:]]*' "$D/err" | head -n 1)"
+check "--ssh-key <key>: prints the usage" grep -q '^Usage: ' "$D/out"
+for opt in version source mariadb-version database agent-version package; do
+    run_args "$opt-apart" "--$opt" value
+    eq "--$opt <value>: refused, exit 1, install not started" "1 no" "$RC $STARTED"
+    check "--$opt <value>: names the option" grep -qF "Unknown option --$opt (" "$D/err"
+done
+# What bolt-migrate and get.adminbolt.com pass must still start the install:
+# options the installer does not know stay ignored (bolt_migrate_contract_test.sh).
+run_args callers --auto-upgrade=1 --show-percentages --version=1.9.11 --channel=convert
+eq "--auto-upgrade=1 --show-percentages: still ignored, the install starts" "0 yes" "$RC $STARTED"
+run_args ssh-key-joined "--ssh-key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample admin"
+eq "--ssh-key=<key>: accepted, the install starts" "0 yes" "$RC $STARTED"
 
 echo
 echo "# passed: $PASS, failed: $FAIL"

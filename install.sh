@@ -4106,6 +4106,9 @@ email_valid() {
 
 main() {
     local AGENT_VERSION_GIVEN=0
+    # AB-4554: the first value option given without "=" (e.g. "--ssh-key"),
+    # refused below once the install report has started.
+    local VALUE_APART_ARG=""
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
@@ -4192,6 +4195,15 @@ main() {
                 ADMIN_USERNAME=""
                 ADMIN_USERNAME_GIVEN=1
                 ;;
+            --version|--source|--mariadb-version|--database|--agent-version|--package|--ssh-key)
+                # AB-4554: "--ssh-key ssh-ed25519 AAAA..." would otherwise drop
+                # both arguments without a word and install without the key
+                # (and "--database mysql8.0" install MariaDB): the value goes
+                # in the same argument, after "=". Unknown options stay
+                # ignored (bolt-migrate and get.adminbolt.com pass
+                # --auto-upgrade=1, tests/bolt_migrate_contract_test.sh).
+                [[ -n "$VALUE_APART_ARG" ]] || VALUE_APART_ARG="$arg"
+                ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
                 if [[ -z "$SSH_KEY_ARG" ]]; then
@@ -4214,6 +4226,15 @@ main() {
     if ((REPORT_CHANNEL_GIVEN)) && ! _report_in_list "$REPORT_CHANNEL_ARG" "$REPORT_CHANNELS"; then
         printf '%bWARNING:%b unknown --channel=%s, reporting this install as direct (known: %s)\n' \
             "$YELLOW" "$NC" "$(shown_arg "$REPORT_CHANNEL_ARG")" "${REPORT_CHANNELS// /, }"
+    fi
+
+    # One of the fixed option names above, so it is printed as it is.
+    if [[ -n "$VALUE_APART_ARG" ]]; then
+        printf '%bERROR:%b Unknown option %s (the value goes in the same argument, after "=": %s=<value>)\n' \
+            "$RED" "$NC" "$VALUE_APART_ARG" "$VALUE_APART_ARG" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
     fi
 
     if ((MARIADB_SERIES_GIVEN)); then
