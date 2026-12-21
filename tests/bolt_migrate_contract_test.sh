@@ -6,9 +6,13 @@
 # repository's tests passed, so what bolt-migrate relies on is pinned here:
 #   - the flags it passes are parsed: --skip-database, --skip-apache,
 #     --version=, --source=, --agent-version=, --package=, --channel=;
-#   - an argument the installer does not know is ignored, not refused
-#     (bolt-migrate passes --auto-upgrade=1, and an older bolt-migrate passes
-#     flags a newer installer may have dropped);
+#   - --auto-upgrade=1, which bolt-migrate passes on every run, and
+#     --show-percentages, which get.adminbolt.com passes next to it, are
+#     accepted and do nothing. Any other argument the installer does not know
+#     is refused (AB-4554), so an option that is dropped one day stays in the
+#     parser without effect: a caller that still passes it must keep working.
+#     bolt-migrate itself passes the options above only to an installer whose
+#     parser has them (supports() in internal/install);
 #   - CloudLinux 9 is accepted;
 #   - the closing summary keeps the lines bolt-migrate reads when the
 #     installer exits non-zero (AB-2480): "CRITICAL <step>: <reason>",
@@ -42,16 +46,38 @@ for arm in '--skip-database)' '--skip-apache)' '--cpanel-conversion)' '--version
     if grep -qF -- "$arm" "$INSTALL_SH"; then ok "parser has $arm"; else nok "parser has $arm (bolt-migrate passes it)"; fi
 done
 
-# The argument loop must not refuse what it does not know: no catch-all arm
-# that exits between the loop's `case "$arg" in` and its `esac`.
-loop=$(awk '/for arg in "\$@"/{f=1} f{print} f&&/^[[:space:]]*esac/{exit}' "$INSTALL_SH")
-if [[ -z "$loop" ]]; then
-    nok "argument loop found"
-elif grep -qE '^[[:space:]]*\*\)' <<<"$loop" && grep -A3 -E '^[[:space:]]*\*\)' <<<"$loop" | grep -qE 'exit|print_error'; then
-    nok "unknown arguments are ignored (a catch-all arm refuses them; bolt-migrate passes --auto-upgrade=1)"
-else
-    ok "unknown arguments are ignored"
-fi
+# The arguments the callers really pass start the install: the real main runs
+# up to a stub of Stage 1. Taken from bolt-migrate internal/install/install.go
+# and channel_test.go, and WebInstaller install-script.sh.
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+starts() { # the arguments of main
+    cat >"$T/child.sh" <<EOF
+ADMINBOLT_INSTALL_SOURCE_ONLY=1
+. "$(cd "$(dirname "$INSTALL_SH")" && pwd)/$(basename "$INSTALL_SH")"
+REPORT_DIR="$T/spool"
+REPORT_UNIT_DIR="$T/units"
+REPORT_SENDER="$T/libexec/send"
+REPORT_MARKER="$T/install-marker"
+REPORT_EUID=0
+stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
+main $(printf '%q ' "$@")
+EOF
+    (cd "$T" && ADMINBOLT_NO_TELEMETRY=1 "$BASH" child.sh 2>&1) | grep -q REACHED-STAGE1
+}
+while read -r caller args; do
+    # shellcheck disable=SC2086
+    if starts $args; then ok "$caller starts the install: $args"; else nok "$caller starts the install: $args"; fi
+done <<'EOF'
+bolt-migrate --auto-upgrade=1
+bolt-migrate --auto-upgrade=1 --version=1.9.0-v1
+bolt-migrate --auto-upgrade=1 --skip-database --skip-apache
+bolt-migrate --auto-upgrade=1 --skip-database --skip-apache --cpanel-conversion --channel=convert --version=1.9.6-pr1656.3345 --source=testing
+bolt-migrate --auto-upgrade=1 --skip-database --skip-apache --version=1.9.0-v1 --agent-version=2.1.0-1.el9 --source=testing --package=bolt-cloudlinux=1.4.0-2.el9
+get.adminbolt.com --auto-upgrade=1 --show-percentages
+get.adminbolt.com --auto-upgrade=1 --show-percentages --version=1.9.11 --channel=get-script --email=user@example.com --no-telemetry
+EOF
+if starts --auto-upgrade=1 --no-such-option; then nok "an unknown option is refused"; else ok "an unknown option is refused"; fi
 
 if grep -qE 'almalinux\|rocky\|cloudlinux\)|cloudlinux\)' "$INSTALL_SH"; then ok "CloudLinux 9 accepted by detect_distribution"; else nok "CloudLinux 9 accepted by detect_distribution"; fi
 

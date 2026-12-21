@@ -4106,9 +4106,9 @@ email_valid() {
 
 main() {
     local AGENT_VERSION_GIVEN=0
-    # AB-4554: the first value option given without "=" (e.g. "--ssh-key"),
-    # refused below once the install report has started.
-    local VALUE_APART_ARG=""
+    # AB-4554: the first argument the loop does not know, refused below once
+    # the other checks have had their say. PREVIOUS_ARG: the argument before.
+    local UNKNOWN_ARG="" UNKNOWN_GIVEN=0 PREVIOUS_ARG=""
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
@@ -4195,15 +4195,6 @@ main() {
                 ADMIN_USERNAME=""
                 ADMIN_USERNAME_GIVEN=1
                 ;;
-            --version|--source|--mariadb-version|--database|--agent-version|--package|--ssh-key)
-                # AB-4554: "--ssh-key ssh-ed25519 AAAA..." would otherwise drop
-                # both arguments without a word and install without the key
-                # (and "--database mysql8.0" install MariaDB): the value goes
-                # in the same argument, after "=". Unknown options stay
-                # ignored (bolt-migrate and get.adminbolt.com pass
-                # --auto-upgrade=1, tests/bolt_migrate_contract_test.sh).
-                [[ -n "$VALUE_APART_ARG" ]] || VALUE_APART_ARG="$arg"
-                ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
                 if [[ -z "$SSH_KEY_ARG" ]]; then
@@ -4212,7 +4203,24 @@ main() {
                     exit 1
                 fi
                 ;;
+            --auto-upgrade=*|--show-percentages)
+                # Without effect, but passed on every run by bolt-migrate and
+                # get.adminbolt.com (tests/bolt_migrate_contract_test.sh). An
+                # option that is dropped one day goes here as well, so the
+                # callers that still pass it keep working.
+                ;;
+            *)
+                # AB-4554: "--ssh-key <key>" or "--databse=mysql8.0" would
+                # otherwise install without what was asked for, without a word.
+                # Only the name after "--channel <name>" is let through: a
+                # wrong --channel warns and never stops the install.
+                if ((!UNKNOWN_GIVEN)) && [[ "$PREVIOUS_ARG" != --channel || "$arg" == -* ]]; then
+                    UNKNOWN_ARG="$arg"
+                    UNKNOWN_GIVEN=1
+                fi
+                ;;
         esac
+        PREVIOUS_ARG="$arg"
     done
 
     # Install report: ID, start event, signal traps and the one EXIT trap.
@@ -4226,15 +4234,6 @@ main() {
     if ((REPORT_CHANNEL_GIVEN)) && ! _report_in_list "$REPORT_CHANNEL_ARG" "$REPORT_CHANNELS"; then
         printf '%bWARNING:%b unknown --channel=%s, reporting this install as direct (known: %s)\n' \
             "$YELLOW" "$NC" "$(shown_arg "$REPORT_CHANNEL_ARG")" "${REPORT_CHANNELS// /, }"
-    fi
-
-    # One of the fixed option names above, so it is printed as it is.
-    if [[ -n "$VALUE_APART_ARG" ]]; then
-        printf '%bERROR:%b Unknown option %s (the value goes in the same argument, after "=": %s=<value>)\n' \
-            "$RED" "$NC" "$VALUE_APART_ARG" "$VALUE_APART_ARG" >&2
-        print_usage
-        report_fail parse_arguments invalid_argument
-        exit 1
     fi
 
     if ((MARIADB_SERIES_GIVEN)); then
@@ -4325,6 +4324,17 @@ main() {
             report_fail parse_arguments invalid_argument
             exit 1
         fi
+    fi
+
+    # Last, so "--email a@b.c" is still answered by the --email check. Only
+    # the name is shown: the value of a mistyped option can be an address
+    # with a token.
+    if ((UNKNOWN_GIVEN)); then
+        printf '%bERROR:%b Unknown option "%s" (a value goes in the same argument, after "=", for example --source=staging)\n' \
+            "$RED" "$NC" "$(shown_arg "${UNKNOWN_ARG%%=*}")" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
     fi
 
     # bolt-agent's %post (Stage 2) starts the box with a self-signed

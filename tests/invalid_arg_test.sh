@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # Tests for invalid --source, --mariadb-version and --email values in
-# install.sh (AB-2282), and for value options given with a space instead of
-# "=" (AB-4554): the value in the error message is cut to 40
+# install.sh (AB-2282), and for options the installer does not know,
+# a value given after a space instead of "=" included (AB-4554): the value in the error message is cut to 40
 # characters, anything unprintable is shown as "?", and escape sequences -
 # raw or typed as text like \e[31m - are never interpreted. No network, no
 # root: Stage 1 is replaced by a stub and install.sh is loaded with
@@ -139,26 +139,48 @@ run_flag mariadb-version "11.4"
 eq "--mariadb-version=11.4: accepted, the install starts" "0 yes" \
     "$RC $(grep -q REACHED-STAGE1 "$D/out" && echo yes || echo no)"
 
-# AB-4554: a value option given with a space instead of "=" dropped the
-# option and its value without a word, so "--ssh-key <key>" installed a
-# server without the key that was asked for.
-echo "# a value after a space instead of \"=\""
-run_args ssh-key-apart --ssh-key "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample admin"
-eq "--ssh-key <key>: refused, exit 1, install not started" "1 no" "$RC $STARTED"
-eq "--ssh-key <key>: says why" 'Unknown option --ssh-key (the value goes in the same argument, after "=": --ssh-key=<value>)' \
-    "$(grep -a -o 'Unknown option [^[:cntrl:]]*' "$D/err" | head -n 1)"
+# AB-4554: an argument the installer did not know was dropped without a word,
+# so "--ssh-key <key>" or "--sshkey=<key>" installed a server without the key
+# that was asked for.
+echo "# unknown options"
+KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample admin"
+unknown() { # $1 the name the message has to show, the rest the arguments
+    local name="$1"
+    shift
+    run_args unknown "$@"
+    eq "$*: refused, exit 1, install not started" "1 no" "$RC $STARTED"
+    eq "$*: says why" "Unknown option \"$name\" (a value goes in the same argument, after \"=\", for example --source=staging)" \
+        "$(grep -a -o 'Unknown option .*' "$D/err")"
+}
+unknown --ssh-key --ssh-key "$KEY"
 check "--ssh-key <key>: prints the usage" grep -q '^Usage: ' "$D/out"
 for opt in version source mariadb-version database agent-version package; do
-    run_args "$opt-apart" "--$opt" value
-    eq "--$opt <value>: refused, exit 1, install not started" "1 no" "$RC $STARTED"
-    check "--$opt <value>: names the option" grep -qF "Unknown option --$opt (" "$D/err"
+    unknown "--$opt" "--$opt" value
 done
-# What bolt-migrate and get.adminbolt.com pass must still start the install:
-# options the installer does not know stay ignored (bolt_migrate_contract_test.sh).
-run_args callers --auto-upgrade=1 --show-percentages --version=1.9.11 --channel=convert
-eq "--auto-upgrade=1 --show-percentages: still ignored, the install starts" "0 yes" "$RC $STARTED"
-run_args ssh-key-joined "--ssh-key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample admin"
+unknown --databse --databse=mysql8.0
+unknown --skip-databse --skip-databse
+unknown -x -x
+unknown stable stable
+unknown "" ""
+unknown --first --first --second
+unknown --sshkey "--sshkey=https://example.com/keys?token=SECRET"
+check "the value of an unknown option is not shown" bash -c '! grep -q SECRET "$1/out" "$1/err"' _ "$D"
+unknown '--x?[31my' $'--x\e[31my'
+unknown "--$(printf 'x%.0s' {1..38})" "--$(printf 'x%.0s' {1..60})"
+unknown --oops --channel --oops
+
+echo "# what was accepted, or refused with its own message, stays so"
+run_args ssh-key-joined "--ssh-key=$KEY"
 eq "--ssh-key=<key>: accepted, the install starts" "0 yes" "$RC $STARTED"
+run_args channel-apart --channel web-installer
+eq "--channel <name>: warns, the install starts" "0 yes 1" "$RC $STARTED $(grep -c 'WARNING:.*unknown --channel=' "$D/out")"
+for pair in "email a@example.com" "without mail" "admin-username bob"; do
+    run_args own-message "--${pair% *}" "${pair#* }"
+    eq "--$pair: refused by its own check only" "1 no 1 0" \
+        "$RC $STARTED $(grep -c "Invalid --${pair% *}=" "$D/err") $(grep -c 'Unknown option' "$D/err")"
+done
+run_args help-after-unknown --databse=mysql8.0 --help
+eq "--help after an unknown option: the usage, exit 0" "0 no" "$RC $STARTED"
 
 echo
 echo "# passed: $PASS, failed: $FAIL"
