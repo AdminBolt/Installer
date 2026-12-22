@@ -15,7 +15,7 @@
 #   sudo ./install.sh --email=user@example.com # activate a 24h trial license for this e-mail (confirmation link extends it to 30 days)
 #   sudo ./install.sh --admin-username=random  # first administrator: admin-<6 random characters> instead of "admin" (or a name of your choice)
 #   sudo ./install.sh --mariadb-version=10.11  # MariaDB 10.11 instead of the default 11.4 (10.11 or 11.4)
-#   sudo ./install.sh --without=mail,dns,ftp   # leave optional components out (small servers); the end of the install says how to add them later
+#   sudo ./install.sh --without=mail,dns,ftp   # leave optional components out (mail, dns, ftp, database); the end of the install says how to add them later
 #   sudo ./install.sh --skip-database          # keep the database server already on the box (no MariaDB steps)
 #   sudo ./install.sh --skip-apache            # no Apache steps (the caller sets the web server up)
 #   sudo ./install.sh --source=testing --agent-version=1.30.4-pr230.1.el9 --package=bolt-php=8.4.14-1.el9
@@ -1142,17 +1142,20 @@ _report_ready() {
     # for a unit that does not exist. AB-2447: a service whose step a cPanel
     # conversion left to the cutover is not expected either; cPanel still
     # serves mail until then.
-    local -a units=(bolt-agent bolt-nginx bolt-php) db_units
+    local -a units=(bolt-agent bolt-nginx bolt-php) db_units=()
     local unit
     if ! _report_in_list mail "$LEFT_OUT_COMPONENTS"; then
         for unit in postfix dovecot; do
             _report_in_list "$unit" "$REPORT_CUTOVER_STEPS" || units+=("$unit")
         done
     fi
-    read -r -a db_units <<<"$DATABASE_UNITS"
+    # With --without=database there is no database server to wait for.
+    _report_in_list database "$LEFT_OUT_COMPONENTS" || read -r -a db_units <<<"$DATABASE_UNITS"
     states=$(_report_bounded systemctl is-active "${units[@]}" "${db_units[@]}" </dev/null 2>/dev/null)
     [[ "$(printf '%s\n' "$states" | head -n "${#units[@]}" | grep -cx active)" -eq "${#units[@]}" ]] || return 1
-    printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
+    if ((${#db_units[@]} > 0)); then
+        printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
+    fi
     code=$(curl -k -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "$REPORT_PANEL_URL" </dev/null 2>/dev/null) || true
     [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]
 }
@@ -1723,6 +1726,13 @@ stage_prerequisites() {
         report_fail check_commands invalid_argument
         exit 1
     fi
+    # Leaving the database out means a server without one: the server that is
+    # here is neither removed nor hidden from the panel.
+    if ((SKIP_DATABASE)) && _report_in_list database "$LEFT_OUT_COMPONENTS"; then
+        print_error "--without=database leaves the database server out, but this server already has one (${DATABASE_SKIP_REASON}). Run the installer without database in --without to keep and use that server."
+        report_fail check_commands invalid_argument
+        exit 1
+    fi
     # A MySQL install dnf cannot run stops here, before any
     # package is installed.
     if [[ "$DATABASE_ENGINE" == mysql* ]]; then
@@ -2210,7 +2220,7 @@ install_packages() {
 # prints the skipped commands themselves: run in that order, they add the
 # component later.
 # ---------------------------------------------------------------------------
-readonly OPTIONAL_COMPONENTS="mail dns ftp"
+readonly OPTIONAL_COMPONENTS="mail dns ftp database"
 
 # Stage 3 step ids of an optional component.
 component_steps() {
@@ -2218,6 +2228,7 @@ component_steps() {
         mail) echo "postfix dovecot rspamd mlmmj postfix_profiles dovecot_profiles rspamd_profiles rspamd_restart system_email app_roundcube" ;;
         dns) echo "powerdns" ;;
         ftp) echo "vsftpd vsftpd_profile" ;;
+        database) echo "mariadb app_phpmyadmin mariadb_profile" ;;
     esac
 }
 
@@ -2227,6 +2238,7 @@ component_description() {
         mail) echo "mail: Postfix, Dovecot, Rspamd (spam filter), MLMMJ (mailing lists), Roundcube webmail and the system e-mail account - no mailboxes or webmail, and the panel's own e-mail (alerts, password resets) is not sent" ;;
         dns) echo "dns: PowerDNS - the server answers no DNS queries, so domains need DNS hosted elsewhere" ;;
         ftp) echo "ftp: vsftpd - no FTP accounts; files can still be managed in the panel's file manager" ;;
+        database) echo "database: MariaDB and phpMyAdmin - no MariaDB or MySQL databases, so WordPress and the other applications that need one cannot be installed; the panel keeps its own data elsewhere, and PostgreSQL can still be added in the panel" ;;
     esac
 }
 
@@ -3298,6 +3310,7 @@ stage_configuration_mariadb() {
     # server) does not get here since AB-2331: database_skip_decide skips the
     # database steps there.
     MARIADB_SERIES=$(mariadb_series_to_install "$MARIADB_SERIES")
+    skip_left_out_step mariadb MariaDB "bolt-cli manage-mariadb --action=install${MARIADB_SERIES:+ --series=${MARIADB_SERIES}}" && return 0
     if [[ -n "$MARIADB_SERIES" ]]; then
         # QA F1: a panel that predates the --series option (an older channel
         # head, a pinned older version) refused the flag and the box was left
@@ -4056,7 +4069,7 @@ agent_db_credentials_from_my_cnf() {
 
 # ---------- Main ----------
 print_usage() {
-    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
+    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp,database>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
     echo "AlmaLinux 9 / Rocky Linux 9 / CloudLinux 9. Stages: 1=ready check, 2=(2.1 settings, 2.2 prereq packages, 2.3 bolt packages), 3=post-install."
     echo "If --version is not provided, latest bolt-panel from repo is installed."
     echo "If --source is not provided, the bolt-repo RPM from adminbolt is used (default). Otherwise the repos point at that channel: stable is production (the same packages as the default), staging and testing are the pre-release channels (PR builds: testing)."
@@ -4255,6 +4268,15 @@ main() {
         local shown="${WITHOUT_ARG:0:40}"
         shown="${shown//[^[:print:]]/?}"
         printf '%bERROR:%b Invalid --without=%s (give --without=<list>, comma-separated, of: %s)\n' "$RED" "$NC" "$shown" "${OPTIONAL_COMPONENTS// /, }" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+
+    # Without a database server there is no engine, series or server to choose.
+    if _report_in_list database "$LEFT_OUT_COMPONENTS" \
+        && { ((DATABASE_GIVEN)) || ((SKIP_DATABASE)) || [[ -n "$MARIADB_SERIES" ]]; }; then
+        printf '%bERROR:%b --without=database installs no database server; it cannot be combined with --database, --mariadb-version or --skip-database\n' "$RED" "$NC" >&2
         print_usage
         report_fail parse_arguments invalid_argument
         exit 1
