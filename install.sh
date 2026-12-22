@@ -4208,10 +4208,11 @@ announce_selection() {
 }
 
 main() {
-    local AGENT_VERSION_GIVEN=0 EMPTY_OPTION="" VERSION_EMPTY=0 AUTOMATED_CALLER=0
+    local AGENT_VERSION_GIVEN=0
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
+    local EMPTY_OPTION="" VERSION_EMPTY=0 AUTOMATED_CALLER=0
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4400,23 +4401,6 @@ main() {
         exit 1
     fi
 
-    # AB-2331 addendum: pinned versions, checked before anything is installed.
-    if ! pinned_versions_valid; then
-        print_usage
-        report_fail parse_arguments invalid_argument
-        exit 1
-    fi
-
-    if [[ -n "$BOLT_SOURCE" ]]; then
-        if ! source_repo_segment "$BOLT_SOURCE" >/dev/null; then
-            printf '%bERROR:%b Invalid --source=%s (allowed: stable, staging, testing)\n' \
-                "$RED" "$NC" "$(shown_arg "$BOLT_SOURCE")" >&2
-            print_usage
-            report_fail parse_arguments invalid_argument
-            exit 1
-        fi
-    fi
-
     # An unset variable in a script must not install another channel or version
     # than the one it names. get.adminbolt.com passes an empty --version= when
     # it cannot read the newest one; it and bolt-migrate are told apart by
@@ -4435,7 +4419,23 @@ main() {
         report_fail parse_arguments invalid_argument
         exit 1
     fi
-    announce_selection
+
+    # AB-2331 addendum: pinned versions, checked before anything is installed.
+    if ! pinned_versions_valid; then
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+
+    if [[ -n "$BOLT_SOURCE" ]]; then
+        if ! source_repo_segment "$BOLT_SOURCE" >/dev/null; then
+            printf '%bERROR:%b Invalid --source=%s (allowed: stable, staging, testing)\n' \
+                "$RED" "$NC" "$(shown_arg "$BOLT_SOURCE")" >&2
+            print_usage
+            report_fail parse_arguments invalid_argument
+            exit 1
+        fi
+    fi
 
     # bolt-agent's %post (Stage 2) starts the box with a self-signed
     # certificate and requests the real one in the background, so a slow or
@@ -4450,6 +4450,7 @@ main() {
     # anything specific to the agent package. The EXIT trap set by
     # report_init removes it (only once this run has created it).
     report_step_result parse_arguments ok
+    announce_selection
     mkdir -p "$(dirname "$REPORT_MARKER")"
     touch "$REPORT_MARKER"
     INSTALL_MARKER_CREATED=1
