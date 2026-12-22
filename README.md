@@ -111,6 +111,12 @@ Stage 1 checks that the external package repositories answer (Remi for PHP, EPEL
 
 Stage 1 also refuses to start when `/etc/selinux/config` sets `SELINUX=enforcing` or `permissive` and `semanage` cannot use the SELinux policy store: the Postfix, Dovecot and Rspamd steps would fail. Install the policy (`dnf install selinux-policy-targeted`) or set `SELINUX=disabled`.
 
+The installer switches SELinux off for AdminBolt and says so. The mode and the `SELINUX=` line from before are kept until the install has succeeded, and are put back when it fails, is interrupted, or ends with a failed critical component. After a run that was killed they are in `/var/lib/adminbolt/selinux-before-install`, and the next failed run puts them back.
+
+Port 8443 has to be free or held by AdminBolt's own `bolt-nginx` service (a reinstall). Another program on it, another nginx included, stops the install before anything is changed, and so does a list of listening ports that cannot be read.
+
+Before the first change the installer prints the chosen channel and version (`Selected: channel ..., bolt-panel ...`) and writes the same line to the system log (`journalctl -t adminbolt-install`). `--version=` and `--source=` without a value are refused.
+
 ## Install flow
 
 The installer runs in 3 stages:

@@ -459,7 +459,7 @@ eq "panel not answering: readiness_check_failed" readiness_check_failed "$(field
 child port '
 report_init
 report_step_result parse_arguments ok
-ss() { printf "tcp LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"httpd\",pid=1,fd=3))\n"; }
+ss() { printf "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\ntcp LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"httpd\",pid=1,fd=3))\n"; }
 check_port_8443'
 fin=$(event install_finished)
 eq "port 8443 taken: port_in_use" "failed check_port_8443 port_in_use 1" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason) $(field "$fin" .exit_code)"
