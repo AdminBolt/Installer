@@ -115,7 +115,7 @@ The installer switches SELinux off for AdminBolt and says so. The mode and the `
 
 Port 8443 has to be free or held by AdminBolt's own `bolt-nginx` service (a reinstall). Another program on it, another nginx included, stops the install before anything is changed, and so does a list of listening ports that cannot be read.
 
-Before the first change the installer prints the chosen channel and version (`Selected: channel ..., bolt-panel ...`) and writes the same line to the system log (`journalctl -t adminbolt-install`). `--version=` and `--source=` without a value are refused.
+Before the first change the installer prints the chosen channel and version (`Selected: channel ..., bolt-panel ...`) and writes the same line to the system log (`journalctl -t adminbolt-install`). `--version=`, `--source=` and `--package=` without a value are refused.
 
 ## Install flow
 
