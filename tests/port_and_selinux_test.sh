@@ -120,6 +120,8 @@ selinux Enforcing SELINUX=enforcing 'false'
 eq "stopped by a failed command: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
 selinux Enforcing SELINUX=enforcing 'kill -TERM $$; sleep 1'
 eq "stopped by a signal: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
+selinux Enforcing SELINUX=enforcing 'kill -HUP $$; sleep 1'
+eq "the terminal closed: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
 selinux Enforcing SELINUX=enforcing 'CRITICAL_FAILED=1'
 eq "ended with a failed critical component: back" "1 Enforcing SELINUX=enforcing" "$RC $MODE $LINE"
 selinux Enforcing SELINUX=enforcing ':'

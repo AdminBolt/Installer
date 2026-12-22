@@ -858,8 +858,9 @@ report_on_exit() {
     mysql_engine_leave_first_start 2>&1
     mysql_engine_drop_unused_marker 2>&1
     if ((INSTALL_MARKER_CREATED)); then rm -f "$REPORT_MARKER"; fi
-    # A signal can come with any status in rc, 0 included.
-    if ((rc != 0)) || [[ -n "$REPORT_SIGNAL" ]]; then selinux_put_back; fi
+    # Does nothing after a success (selinux_forget). Not asked of rc: a run
+    # ended by a signal comes here with the status of its last command, 0 too.
+    selinux_put_back
     # A failed install with --force-existing-server: the backup path again,
     # since the install never reaches the summary that names it.
     if ((rc != 0)) && [[ -n "$PREINSTALL_BACKUP_DIR" ]]; then
