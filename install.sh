@@ -4215,6 +4215,9 @@ announce_selection() {
     logger -t adminbolt-install -- "Selected: ${selection}" 2>/dev/null || true
 }
 
+# True for a value that holds nothing: empty, or white space only.
+blank() { [[ "$1" != *[![:space:]]* ]]; }
+
 main() {
     local AGENT_VERSION_GIVEN=0
     # AB-4554: the first argument the loop does not know, refused below once
@@ -4223,7 +4226,7 @@ main() {
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
-    local EMPTY_OPTION="" VERSION_EMPTY=0 AUTOMATED_CALLER=0
+    local EMPTY_OPTION="" VERSION_EMPTY=0 PACKAGE_EMPTY=0 AUTOMATED_CALLER=0
     # Passed on every run by bolt-migrate and get.adminbolt.com.
     [[ " $*" != *" --auto-upgrade="* ]] || AUTOMATED_CALLER=1
     for arg in "$@"; do
@@ -4287,6 +4290,9 @@ main() {
                 AGENT_VERSION_GIVEN=1
                 ;;
             --package=*)
+                # Every one of them counts, so a later one does not make up
+                # for an empty one.
+                if blank "${arg#--package=}"; then PACKAGE_EMPTY=1; fi
                 PINNED_PACKAGES+="${arg#--package=}"$'\n'
                 ;;
             --channel=*)
@@ -4315,7 +4321,7 @@ main() {
                 ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
-                if [[ -z "$SSH_KEY_ARG" ]]; then
+                if blank "$SSH_KEY_ARG"; then
                     print_error "--ssh-key= needs a public key or an https:// URL"
                     print_usage
                     exit 1
@@ -4427,11 +4433,12 @@ main() {
         exit 1
     fi
 
-    # An unset variable in a script must not install another channel or version
-    # than the one it names. get.adminbolt.com passes an empty --version= when
-    # it cannot read the newest one; it and bolt-migrate are told apart by
-    # --auto-upgrade, and get the newest version as before.
+    # An unset variable in a script must not install another channel, version
+    # or build than the one it names. get.adminbolt.com passes an empty
+    # --version= when it cannot read the newest one; it and bolt-migrate are
+    # told apart by --auto-upgrade, and get the newest version as before.
     if ((VERSION_EMPTY && !AUTOMATED_CALLER)); then EMPTY_OPTION="--version"; fi
+    if ((PACKAGE_EMPTY)); then EMPTY_OPTION="--package"; fi
     if [[ -n "$EMPTY_OPTION" ]]; then
         printf '%bERROR:%b %s= needs a value\n' "$RED" "$NC" "$EMPTY_OPTION" >&2
         print_usage

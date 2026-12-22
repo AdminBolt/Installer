@@ -185,7 +185,7 @@ has "and logged before the first change" "Selected: channel staging, bolt-panel 
 eq "printed before Stage 1" "Selected REACHED-STAGE1" "$(grep -oE '^Selected|^REACHED-STAGE1' <<<"$OUT" | paste -sd' ' -)"
 args
 has "the defaults are named" "Selected: channel default (the repository set up by bolt-repo), bolt-panel newest in that channel" "$OUT"
-for option in --source --version; do
+for option in --source --version --package; do
     args "$option="
     eq "$option= is refused" "1 " "$RC $LOGGED"
     has "$option=: says why" "$option= needs a value" "$OUT"
@@ -197,6 +197,25 @@ args --auto-upgrade=1 --source=
 eq "an empty --source= is refused for everybody" 1 "$RC"
 args --source= --source=staging --version= --version=1.9.11-v1
 has "the last value of an option counts" "Selected: channel staging, bolt-panel 1.9.11-v1" "$OUT"
+args --package= --package=bolt-php=8.4.14-1.el9 --source=staging
+eq "an empty --package= is refused next to a good one, and --source= does not hide it" "1 " "$RC $LOGGED"
+args --auto-upgrade=1 --package=
+eq "an empty --package= is refused for everybody" "1 " "$RC $LOGGED"
+args --package=bolt-php=
+eq "a --package= without the version is refused" "1 " "$RC $LOGGED"
+args --package=bolt-php=8.4.14-1.el9 --package=bolt-nginx=1.30.3-1
+has "two pinned packages are accepted" REACHED-STAGE1 "$OUT"
+# --channel= only names what started the install and --auto-upgrade= has no
+# effect: both go on without a value. Every other option is refused.
+for option in $(grep -oE '^ {12}--[a-z-]+=\*' "$INSTALL_SH" | tr -d ' *'); do
+    for value in '' ' ' $'\n' $' \t '; do
+        args "$option$value"
+        case "$option" in
+            --channel=|--auto-upgrade=) eq "$option with nothing in it goes on" "0 yes" "$RC $([[ "$OUT" == *REACHED-STAGE1* ]] && echo yes)" ;;
+            *) eq "$option with nothing in it ($(printf %q "$value")) is refused before any change" "1  no" "$RC $LOGGED $([[ "$OUT" == *REACHED-STAGE1* ]] && echo yes || echo no)" ;;
+        esac
+    done
+done
 args '--version=1.9.11;reboot'
 eq "a version with other characters is refused" 1 "$RC"
 
