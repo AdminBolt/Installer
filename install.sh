@@ -2700,7 +2700,7 @@ selinux_remember() {
     SELINUX_ORIGINAL_LINE="$line"
     SELINUX_REMEMBERED=1
     if [[ "$mode" != Enforcing ]] && [[ -z "$line" || "$line" == SELINUX=disabled ]]; then return 0; fi
-    if ! { mkdir -p -m 0700 "$(dirname "$SELINUX_ORIGINAL_FILE")" && printf 'mode=%s\n%s\n' "$mode" "$line" >"$SELINUX_ORIGINAL_FILE.new" \
+    if ! { (umask 077 && mkdir -p "$(dirname "$SELINUX_ORIGINAL_FILE")") && printf 'mode=%s\n%s\n' "$mode" "$line" >"$SELINUX_ORIGINAL_FILE.new" \
         && mv -fT "$SELINUX_ORIGINAL_FILE.new" "$SELINUX_ORIGINAL_FILE"; } 2>/dev/null; then
         printf '%bWARNING:%b the SELinux state could not be saved in %s; it is put back after a failed install, but not after one that is killed\n' "$YELLOW" "$NC" "$SELINUX_ORIGINAL_FILE"
     fi
