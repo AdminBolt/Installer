@@ -152,7 +152,7 @@ ADMINBOLT_INSTALL_SOURCE_ONLY=1
 REPORT_DIR="$T/spool" REPORT_UNIT_DIR="$T/units" REPORT_SENDER="$T/libexec/send" REPORT_MARKER="$T/marker" REPORT_EUID=0
 logger() { echo "\$* marker=\$INSTALL_MARKER_CREATED" >>"$T/logged"; }
 stage_prerequisites() { echo REACHED-STAGE1; exit 0; }
-main $(printf '%q ' "$@")
+main $( (($# == 0)) || printf '%q ' "$@")
 CHILD
     OUT=$(ADMINBOLT_NO_TELEMETRY=1 "$BASH" "$T/child.sh" 2>&1)
     RC=$?
