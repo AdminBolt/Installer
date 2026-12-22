@@ -2671,7 +2671,9 @@ trial_result_of() {
 # The SELinux mode and setting from before the install, kept until the install
 # has succeeded: in this shell, and in a file for a run that was killed before
 # it could put them back.
-SELINUX_ORIGINAL_FILE="/var/lib/adminbolt/selinux-before-install"
+# Not under /var/lib/adminbolt, which the panel's web user owns: root trusts
+# what this file says.
+SELINUX_ORIGINAL_FILE="/var/lib/adminbolt-installer/selinux-before-install"
 SELINUX_ORIGINAL_MODE=""
 SELINUX_ORIGINAL_LINE=""
 SELINUX_REMEMBERED=0
@@ -2683,19 +2685,23 @@ selinux_remember() {
     local mode line earlier
     mode=$(getenforce 2>/dev/null) || mode=""
     line=$(selinux_config_line)
-    # Left by a run that was killed. It counts while the setting is still the
-    # one that run wrote; a setting changed since then is somebody's choice.
-    if [[ -f "$SELINUX_ORIGINAL_FILE" && "$line" == SELINUX=disabled ]]; then
-        earlier=$(sed -n 's/^mode=//p' "$SELINUX_ORIGINAL_FILE" 2>/dev/null | head -n 1)
-        [[ -z "$earlier" ]] || mode="$earlier"
-        earlier=$(grep -m 1 '^SELINUX=' "$SELINUX_ORIGINAL_FILE" 2>/dev/null) || earlier=""
-        [[ -z "$earlier" ]] || line="$earlier"
+    # Left by a run that was killed. It counts while the server is still as that
+    # run left it: the setting is the one it wrote, or it was cut off between
+    # the mode and the setting. Anything else is somebody's choice since then.
+    if [[ -f "$SELINUX_ORIGINAL_FILE" && ! -L "$SELINUX_ORIGINAL_FILE" ]]; then
+        earlier=$(grep -m 1 -E '^SELINUX=(enforcing|permissive|disabled)[[:space:]]*$' "$SELINUX_ORIGINAL_FILE" 2>/dev/null) || earlier=""
+        if [[ "$line" == SELINUX=disabled || ( "$mode" == Permissive && "$line" == "$earlier" ) ]]; then
+            [[ -z "$earlier" ]] || line="$earlier"
+            earlier=$(grep -m 1 -x -E 'mode=(Enforcing|Permissive|Disabled)' "$SELINUX_ORIGINAL_FILE" 2>/dev/null) || earlier=""
+            [[ -z "$earlier" ]] || mode="${earlier#mode=}"
+        fi
     fi
     SELINUX_ORIGINAL_MODE="$mode"
     SELINUX_ORIGINAL_LINE="$line"
     SELINUX_REMEMBERED=1
     if [[ "$mode" != Enforcing ]] && [[ -z "$line" || "$line" == SELINUX=disabled ]]; then return 0; fi
-    if ! { mkdir -p "$(dirname "$SELINUX_ORIGINAL_FILE")" && printf 'mode=%s\n%s\n' "$mode" "$line" >"$SELINUX_ORIGINAL_FILE"; } 2>/dev/null; then
+    if ! { mkdir -p -m 0700 "$(dirname "$SELINUX_ORIGINAL_FILE")" && printf 'mode=%s\n%s\n' "$mode" "$line" >"$SELINUX_ORIGINAL_FILE.new" \
+        && mv -fT "$SELINUX_ORIGINAL_FILE.new" "$SELINUX_ORIGINAL_FILE"; } 2>/dev/null; then
         printf '%bWARNING:%b the SELinux state could not be saved in %s; it is put back after a failed install, but not after one that is killed\n' "$YELLOW" "$NC" "$SELINUX_ORIGINAL_FILE"
     fi
     print_info "SELinux before the install: ${mode:-unknown}, ${line:-no SELINUX= line} in ${SELINUX_CONFIG}. It is switched off for AdminBolt and put back if the install fails."
@@ -2728,12 +2734,14 @@ selinux_put_back() {
         return 0
     fi
     rm -f "$SELINUX_ORIGINAL_FILE"
+    rmdir "$(dirname "$SELINUX_ORIGINAL_FILE")" 2>/dev/null || true
 }
 
 # After a successful install the new state is the server's own.
 selinux_forget() {
     SELINUX_REMEMBERED=0
     rm -f "$SELINUX_ORIGINAL_FILE"
+    rmdir "$(dirname "$SELINUX_ORIGINAL_FILE")" 2>/dev/null || true
 }
 
 # ---------- Stage 2: Prepare → Prerequisite packages → Bolt packages ----------
@@ -4213,6 +4221,8 @@ main() {
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
     local EMPTY_OPTION="" VERSION_EMPTY=0 AUTOMATED_CALLER=0
+    # Passed on every run by bolt-migrate and get.adminbolt.com.
+    [[ " $*" != *" --auto-upgrade="* ]] || AUTOMATED_CALLER=1
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4226,6 +4236,7 @@ main() {
                 ;;
             --source=*)
                 BOLT_SOURCE="${arg#--source=}"
+                EMPTY_OPTION=""
                 [[ -n "$BOLT_SOURCE" ]] || EMPTY_OPTION="--source"
                 ;;
             --email=*)
@@ -4254,11 +4265,6 @@ main() {
                 # in the same argument, after "--without=".
                 ((WITHOUT_GIVEN)) && WITHOUT_ARG+=","
                 WITHOUT_GIVEN=1
-                ;;
-            --auto-upgrade=*)
-                # Without effect on the install; bolt-migrate and
-                # get.adminbolt.com pass it on every run.
-                AUTOMATED_CALLER=1
                 ;;
             --skip-database)
                 SKIP_DATABASE=1
@@ -4479,7 +4485,12 @@ main() {
 
     # AB-1379: a failed critical component makes the whole install fail, after
     # the summary and the access details have been printed.
-    [ "${CRITICAL_FAILED:-0}" -eq 1 ] && exit 1
+    if [ "${CRITICAL_FAILED:-0}" -eq 1 ]; then
+        if [[ "$SELINUX_ORIGINAL_MODE" == Enforcing || "$SELINUX_ORIGINAL_LINE" == SELINUX=enforcing ]]; then
+            print_info "SELinux goes back to enforcing now. AdminBolt does not support that: before you install the failed component by hand, run setenforce 0 and set SELINUX=disabled in ${SELINUX_CONFIG}, or run the installer again."
+        fi
+        exit 1
+    fi
     selinux_forget
     return 0
 }

@@ -124,6 +124,7 @@ selinux Enforcing SELINUX=enforcing 'kill -HUP $$; sleep 1'
 eq "the terminal closed: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
 selinux Enforcing SELINUX=enforcing 'CRITICAL_FAILED=1'
 eq "ended with a failed critical component: back" "1 Enforcing SELINUX=enforcing" "$RC $MODE $LINE"
+has "and says it before a component is installed by hand" "before you install the failed component by hand" "$OUT"
 selinux Enforcing SELINUX=enforcing ':'
 eq "succeeded: stays off, nothing kept" "0 Permissive SELINUX=disabled none" "$RC $MODE $LINE $KEPT"
 selinux Permissive SELINUX=permissive 'exit 1'
@@ -139,9 +140,28 @@ eq "putting back failed: the record stays" "1 SELINUX=enforcing kept" "$RC $LINE
 has "putting back failed: says what it was" "could not be put back completely. Before the install it was Enforcing" "$OUT"
 selinux Permissive SELINUX=disabled 'exit 1'
 eq "after a killed run: a failed rerun puts the first state back" "Enforcing SELINUX=enforcing none" "$MODE $LINE $KEPT"
+mkdir -p "$T/state"
 printf 'mode=Enforcing\nSELINUX=enforcing\n' >"$T/state/selinux-before-install"
 selinux Permissive SELINUX=permissive 'exit 1'
 eq "a setting changed since the killed run is kept" "Permissive SELINUX=permissive" "$MODE $LINE"
+mkdir -p "$T/state"
+printf 'mode=Enforcing\nSELINUX=enforcing\n' >"$T/state/selinux-before-install"
+selinux Permissive SELINUX=enforcing 'exit 1'
+eq "killed between the mode and the setting: the mode goes back too" "Enforcing SELINUX=enforcing" "$MODE $LINE"
+mkdir -p "$T/state"
+echo untouched >"$T/target"
+ln -s "$T/target" "$T/state/selinux-before-install"
+selinux Enforcing SELINUX=enforcing 'exit 1'
+eq "a link in place of the record is replaced, not followed" "untouched Enforcing SELINUX=enforcing none" "$(cat "$T/target") $MODE $LINE $KEPT"
+mkdir -p "$T/state"
+printf 'mode=Enforcing\nSELINUX=x; reboot\n' >"$T/state/selinux-before-install"
+selinux Permissive SELINUX=disabled 'exit 1'
+eq "a record with another value for the setting does not reach the file" "SELINUX=disabled" "$LINE"
+case "$(ADMINBOLT_INSTALL_SOURCE_ONLY=1 bash -c ". '$INSTALL_SH'; echo \$SELINUX_ORIGINAL_FILE")" in
+    /var/lib/adminbolt/*) nok "the record is not kept where the panel's web user can write" ;;
+    /*) ok "the record is not kept where the panel's web user can write" ;;
+    *) nok "the record has a fixed path" ;;
+esac
 
 # args <arguments>: main up to Stage 1. Sets OUT, RC, LOGGED and MARKER.
 args() {
@@ -175,6 +195,8 @@ args --auto-upgrade=1 --show-percentages --version=
 has "an empty --version= from get.adminbolt.com installs the newest, as before" REACHED-STAGE1 "$OUT"
 args --auto-upgrade=1 --source=
 eq "an empty --source= is refused for everybody" 1 "$RC"
+args --source= --source=staging --version= --version=1.9.11-v1
+has "the last value of an option counts" "Selected: channel staging, bolt-panel 1.9.11-v1" "$OUT"
 args '--version=1.9.11;reboot'
 eq "a version with other characters is refused" 1 "$RC"
 
