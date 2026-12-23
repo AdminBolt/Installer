@@ -149,6 +149,12 @@ readonly CPANEL_SKIPPED_STEPS=(powerdns postfix postfix_profiles dovecot dovecot
 CONVERSION_STEPS=()
 # Outcome of the last run_or_warn: ok, failed, deferred or conversion.
 LAST_STEP_RESULT=""
+# Components that are installed and running, but with a part of them not done:
+# "<step>: <what bolt-cli said last>". Only manage-my-apache says so, with this
+# exit code (AbstractManageServiceCommand::INSTALLED_PARTLY in the panel; an
+# older panel never does), when an error page was not written.
+PARTLY_STEPS=()
+readonly INSTALLED_PARTLY_EXIT=3
 # External repositories that did not answer the Stage 1 probe, by name.
 UNREACHABLE_REPOSITORIES=()
 readonly WEB_INSTALL_ROOT="/usr/local/bolt/web"
@@ -2380,6 +2386,10 @@ run_or_warn() {
         report_step_cutover "$step"
         CONVERSION_STEPS+=("${desc}: cPanel's ${owner} still owns it, installed at the cutover")
         LAST_STEP_RESULT=conversion
+    elif [[ "$rc" -eq "$INSTALLED_PARTLY_EXIT" && "$step" == myapache ]]; then
+        record_installed_partly "$desc" "$out"
+        report_step_result "$step" ok
+        LAST_STEP_RESULT=ok
     else
         echo -e "${YELLOW}WARNING:${NC} $desc failed (continuing)"; report_step_result "$step" failed
         record_failure "$desc" "$out"
@@ -2499,6 +2509,16 @@ is_critical_step() {
     return 1
 }
 
+# For a step that ended with INSTALLED_PARTLY_EXIT: a warning and a line for
+# the closing summary. bolt-cli says last, in one line, what is missing
+# and at its end what to do, so the line is not cut.
+record_installed_partly() {
+    local desc="$1" out="$2" missing
+    missing=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C tr -d '[:cntrl:]')
+    echo -e "${YELLOW}WARNING:${NC} $desc installed, but not all of it (continuing)"
+    PARTLY_STEPS+=("${desc}: ${missing:-run bolt-cli manage-my-apache --action=status}")
+}
+
 # Whether this install is bolt-migrate's in-place conversion of a live cPanel
 # server (AB-2480): --cpanel-conversion, or cPanel installed and --skip-apache
 # given (what every bolt-migrate since AB-2331 passes, so an older
@@ -2564,6 +2584,11 @@ print_failure_summary() {
             printf '%b  %s\n' "${CYAN}CONVERSION${NC}" "$step"
         done
         echo "cPanel keeps serving mail and DNS until bolt-migrate stops its services at the cutover and installs these; nothing to fix here."
+        echo -e ""
+    fi
+    if ((${#PARTLY_STEPS[@]} > 0)); then
+        echo -e "${BOLD}${YELLOW}--- Installed, but not all of it (${#PARTLY_STEPS[@]}) ---${NC}"
+        printf '%b  %s\n' "${YELLOW}WARNING${NC}" "${PARTLY_STEPS[@]}"
         echo -e ""
     fi
     [[ -n "$STOPPED_STEP" ]] || [ "${#FAILED_STEPS[@]}" -gt 0 ] || return 0
@@ -3270,7 +3295,7 @@ stage_configuration() {
         echo -e "${BOLD}${RED}|  Installation Incomplete: critical components failed     |${NC}"
         echo -e "${BOLD}${RED}+----------------------------------------------------------+${NC}\n"
         echo -e "${RED}This server cannot host mail, databases or PHP sites until the CRITICAL steps above are fixed and installed again (bolt-cli manage-<component> --action=install).${NC}\n"
-    elif [ "${#FAILED_STEPS[@]}" -gt 0 ]; then
+    elif [ $((${#FAILED_STEPS[@]} + ${#PARTLY_STEPS[@]})) -gt 0 ]; then
         echo -e "${BOLD}${YELLOW}+----------------------------------------------------------+${NC}"
         echo -e "${BOLD}${YELLOW}|          Installation Completed With Warnings            |${NC}"
         echo -e "${BOLD}${YELLOW}+----------------------------------------------------------+${NC}\n"
