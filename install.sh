@@ -121,8 +121,8 @@ DEFERRED_STEPS=()
 # closing summary says how to check it, and the install report does not name
 # the step. "<step>: <job and command>".
 RUNNING_STEPS=()
-# Follow-up steps of those components, not started: "<step>: when <component> is
-# done, run: <command>".
+# Follow-up steps of those components, not started: "<step>: once
+# installed (<component>), run: <command>".
 WAITING_STEPS=()
 readonly STILL_RUNNING_EXIT=76
 # AB-2480: bolt-migrate converts a live cPanel server in place by running
@@ -2327,7 +2327,7 @@ components_of_follow_up_step() {
     case "$1" in
         ssh_profiles) echo "ssh_server" ;;
         firewall_setup) echo "nftables" ;;
-        system_email) echo "postfix dovecot" ;;
+        system_email) echo "postfix dovecot rspamd" ;;
         postfix_profiles) echo "postfix" ;;
         dovecot_profiles) echo "dovecot" ;;
         redis_profiles) echo "redis" ;;
@@ -2343,17 +2343,16 @@ components_of_follow_up_step() {
 # yet, and nothing runs it later: it is not started, and the closing summary
 # gives its command.
 skip_waiting_step() {
-    local step="$1" desc="$2" cmd="$3" component
+    local step="$1" desc="$2" cmd="$3" component waits=""
     for component in $(components_of_follow_up_step "$step"); do
-        _report_in_list "$component" "$REPORT_RUNNING_STEPS" || continue
-        print_info "${desc}: not started, ${component} is still being installed"
-        WAITING_STEPS+=("${desc}: when ${component} is done, run: ${cmd}")
-        report_step_running "$step"
-        LAST_STEP_RESULT=running
-        echo -e ""
-        return 0
+        _report_in_list "$component" "$REPORT_RUNNING_STEPS" && waits+="${waits:+ and }${component}"
     done
-    return 1
+    [[ -n "$waits" ]] || return 1
+    print_info "${desc}: not started, still being installed: ${waits}"
+    WAITING_STEPS+=("${desc}: once installed (${waits}), run: ${cmd}")
+    report_step_running "$step"
+    LAST_STEP_RESULT=running
+    echo -e ""
 }
 
 # The choice is kept for the panel in bolt-config.ini, next to the install
@@ -2562,7 +2561,7 @@ record_still_running() {
     local desc="$1" step="$2" out="$3" job check
     job=$(sed -nE 's/.*Job ID: ([A-Za-z0-9._-]+).*/\1/p' "$out" 2>/dev/null | tail -n 1)
     check=$(grep -oE 'bolt-cli [a-z-]+ --action=status( --[a-z-]+=[A-Za-z0-9._-]+)*' "$out" 2>/dev/null | tail -n 1)
-    _print_message "${YELLOW}NOTE:${NC}" "$desc is still running on the server and has not failed (continuing)"
+    _print_message "${YELLOW}NOTE:${NC}" "$desc had not ended when the installer stopped waiting for it; the server goes on with it (continuing)"
     RUNNING_STEPS+=("${desc}: job ${job:-without an ID}, check it with: ${check:-journalctl -u bolt-agent}")
     report_step_running "$step"
     LAST_STEP_RESULT=running
@@ -2645,10 +2644,11 @@ print_failure_summary() {
         for step in "${RUNNING_STEPS[@]}"; do
             printf '%b  %s\n' "${YELLOW}RUNNING${NC}" "$step"
         done
+        echo "The installer stopped waiting for these; the server goes on with them. Do not reboot it or run the installer again before they are done."
         for step in "${WAITING_STEPS[@]}"; do
             printf '%b  %s\n' "${YELLOW}TO DO${NC}" "$step"
         done
-        echo "These have not failed: the server works on them after the installer has ended. Do not reboot it or run the installer again before they are done."
+        ((${#WAITING_STEPS[@]} == 0)) || echo "Nothing runs the TO DO steps by itself: run them when the component they name is done."
         echo -e ""
     fi
     if ((${#CONVERSION_STEPS[@]} > 0)); then

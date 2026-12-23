@@ -179,7 +179,7 @@ echo "# components whose job bolt-cli stopped waiting for"
 d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-mail')manage-postfix-profiles\\tError: no such service\\nmanage-mariadb-default-profile\\tError: no server\\n")
 out=$(strip <"$d/out")
 vars=$(cat "$d/vars")
-has "said at the step" "NOTE: Postfix is still running on the server and has not failed (continuing)" "$out"
+has "said at the step" "NOTE: Postfix had not ended when the installer stopped waiting for it; the server goes on with it (continuing)" "$out"
 has "the summary counts them" "--- Still running on the server (3) ---" "$out"
 has "and names job and command" "RUNNING  PHP 8.4: job job-php, check it with: bolt-cli manage-php --action=status --php-version=8.4" "$out"
 has "for the database with its series" ": job job-db, check it with: bolt-cli manage-mariadb --action=status" "$out"
@@ -194,13 +194,22 @@ has "no required failure in the report" "REPORT_FAILED_REQUIRED=
 " "$vars
 "
 has "the readiness check knows them" "REPORT_RUNNING_STEPS=mariadb postfix php84 postfix_profiles mariadb_profile system_email" "$vars"
-has "the steps that need them are named with their command" "TO DO  Postfix profiles: when postfix is done, run: bolt-cli manage-postfix-profiles --action=install" "$out"
-has "for the database too" "TO DO  MariaDB profile: when mariadb is done, run: bolt-cli manage-mariadb-default-profile --action=install" "$out"
+has "the steps that need them are named with their command" "TO DO  Postfix profiles: once installed (postfix), run: bolt-cli manage-postfix-profiles --action=install" "$out"
+has "for the database too" "TO DO  MariaDB profile: once installed (mariadb), run: bolt-cli manage-mariadb-default-profile --action=install" "$out"
 hasnt "they are not started" "manage-postfix-profiles" "$(cat "$d/bolt-cli.log")"
 hasnt "nor the one of the database" "manage-mariadb-default-profile" "$(cat "$d/bolt-cli.log")"
 has "the profile of a component that is done is applied" "manage-dovecot-profiles --action=install" "$(cat "$d/bolt-cli.log")"
 hasnt "PHP 8.4 is not marked installed by its profile" "manage-php-default-profile" "$(cat "$d/bolt-cli.log")"
 has "the post-install setup is still queued" "post-install-provision" "$(cat "$d/bolt-cli.log")"
+
+has "and that they are left to the administrator" "Nothing runs the TO DO steps by itself" "$out"
+
+echo "# the system e-mail account needs every mail service"
+d=$(run_stage3 "$(running 'manage-rspamd --action=install' 'manage-rspamd --action=status' 'job-sp')manage-system-email-account\\tError: rspamd is not installed\\n")
+has "it waits for Rspamd alone" "TO DO  System email: once installed (rspamd), run: bolt-cli manage-system-email-account --action=install" "$(strip <"$d/out")"
+has "and does not fail" "FAILED=0" "$(cat "$d/vars")"
+d=$(run_stage3 "$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-p')$(running 'manage-dovecot --action=install' 'manage-dovecot --action=status' 'job-d')")
+has "it names each one it waits for" "TO DO  System email: once installed (postfix and dovecot), run:" "$(strip <"$d/out")"
 
 echo "# still running next to a failure: the failure decides"
 d=$(run_stage3 "$(running 'manage-redis --action=install' 'manage-redis --action=status' 'job-r')manage-postfix --action=install\\tError: no package\\n")
