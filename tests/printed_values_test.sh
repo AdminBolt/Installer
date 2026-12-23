@@ -83,8 +83,8 @@ for kind in error info success progress; do
     clean "print_${kind}" 'a?]0;owned??[2J?31m'
     if grep -qaF -- '\033[31m' <<<"$OUT"; then ok "print_${kind}: a typed escape sequence stays text"; else nok "print_${kind}: a typed escape sequence stays text"; fi
 done
-run 'print_info "100% — zażółć"' x
-if grep -qaF -- '100% — zażółć' <<<"$OUT"; then ok "other text is printed as it is"; else nok "other text is printed as it is" "$OUT"; fi
+run $'print_info "100% \u2013 za\u017c\u00f3\u0142\u0107"' x
+if grep -qaF -- $'100% \u2013 za\u017c\u00f3\u0142\u0107' <<<"$OUT"; then ok "other text is printed as it is"; else nok "other text is printed as it is" "$OUT"; fi
 
 echo
 echo "passed: $PASS, failed: $FAIL"
