@@ -121,6 +121,9 @@ DEFERRED_STEPS=()
 # closing summary says how to check it, and the install report does not name
 # the step. "<step>: <job and command>".
 RUNNING_STEPS=()
+# Follow-up steps of those components, not started: "<step>: when <component> is
+# done, run: <command>".
+WAITING_STEPS=()
 readonly STILL_RUNNING_EXIT=76
 # AB-2480: bolt-migrate converts a live cPanel server in place by running
 # this installer next to cPanel. There cPanel's own packages still own mail
@@ -2319,6 +2322,40 @@ skip_left_out_step() {
     return 0
 }
 
+# The components a follow-up step needs on the server before it can work.
+components_of_follow_up_step() {
+    case "$1" in
+        ssh_profiles) echo "ssh_server" ;;
+        firewall_setup) echo "nftables" ;;
+        system_email) echo "postfix dovecot" ;;
+        postfix_profiles) echo "postfix" ;;
+        dovecot_profiles) echo "dovecot" ;;
+        redis_profiles) echo "redis" ;;
+        rspamd_profiles|rspamd_restart) echo "rspamd" ;;
+        mariadb_profile) echo "mariadb" ;;
+        myapache_profile) echo "myapache" ;;
+        vsftpd_profile) echo "vsftpd" ;;
+        fail2ban_profile) echo "fail2ban" ;;
+    esac
+}
+
+# A step that sets up a component which is still being installed cannot work
+# yet, and nothing runs it later: it is not started, and the closing summary
+# gives its command.
+skip_waiting_step() {
+    local step="$1" desc="$2" cmd="$3" component
+    for component in $(components_of_follow_up_step "$step"); do
+        _report_in_list "$component" "$REPORT_RUNNING_STEPS" || continue
+        print_info "${desc}: not started, ${component} is still being installed"
+        WAITING_STEPS+=("${desc}: when ${component} is done, run: ${cmd}")
+        report_step_running "$step"
+        LAST_STEP_RESULT=running
+        echo -e ""
+        return 0
+    done
+    return 1
+}
+
 # The choice is kept for the panel in bolt-config.ini, next to the install
 # ID: only the installer knows that a service is missing because it was
 # left out. Written on every install, empty when nothing was left out, so a
@@ -2387,6 +2424,7 @@ run_or_warn() {
     LAST_STEP_RESULT=skipped
     skip_left_out_step "$step" "$desc" "$cmd" && return 0
     skip_cpanel_owned_step "$step" "$desc" && return 0
+    skip_waiting_step "$step" "$desc" "$cmd" && return 0
     print_info "$desc"
     report_step_start "$step"
     out=$(mktemp)
@@ -2606,6 +2644,9 @@ print_failure_summary() {
         echo -e "${BOLD}${YELLOW}--- Still running on the server (${#RUNNING_STEPS[@]}) ---${NC}"
         for step in "${RUNNING_STEPS[@]}"; do
             printf '%b  %s\n' "${YELLOW}RUNNING${NC}" "$step"
+        done
+        for step in "${WAITING_STEPS[@]}"; do
+            printf '%b  %s\n' "${YELLOW}TO DO${NC}" "$step"
         done
         echo "These have not failed: the server works on them after the installer has ended. Do not reboot it or run the installer again before they are done."
         echo -e ""

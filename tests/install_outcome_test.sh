@@ -176,7 +176,7 @@ eq "the reason as it is shown" "WARNING  Redis: Error: ?]0;owned?? 31m redis" "$
 # ------------------------------------------------- jobs still running (76)
 running() { printf '%s\\tThe job is still running after 1800 status checks.\\\\nCheck it with: bolt-cli %s\\\\nJob did not complete within the expected time. Job ID: %s\\n' "$1" "$2" "$3"; }
 echo "# components whose job bolt-cli stopped waiting for"
-d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-mail')")
+d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-mail')manage-postfix-profiles\\tError: no such service\\nmanage-mariadb-default-profile\\tError: no server\\n")
 out=$(strip <"$d/out")
 vars=$(cat "$d/vars")
 has "said at the step" "NOTE: Postfix is still running on the server and has not failed (continuing)" "$out"
@@ -193,7 +193,12 @@ has "no optional failure in the report" "REPORT_FAILED_OPTIONAL=
 has "no required failure in the report" "REPORT_FAILED_REQUIRED=
 " "$vars
 "
-has "the readiness check knows them" "REPORT_RUNNING_STEPS=mariadb postfix php84" "$vars"
+has "the readiness check knows them" "REPORT_RUNNING_STEPS=mariadb postfix php84 postfix_profiles mariadb_profile system_email" "$vars"
+has "the steps that need them are named with their command" "TO DO  Postfix profiles: when postfix is done, run: bolt-cli manage-postfix-profiles --action=install" "$out"
+has "for the database too" "TO DO  MariaDB profile: when mariadb is done, run: bolt-cli manage-mariadb-default-profile --action=install" "$out"
+hasnt "they are not started" "manage-postfix-profiles" "$(cat "$d/bolt-cli.log")"
+hasnt "nor the one of the database" "manage-mariadb-default-profile" "$(cat "$d/bolt-cli.log")"
+has "the profile of a component that is done is applied" "manage-dovecot-profiles --action=install" "$(cat "$d/bolt-cli.log")"
 hasnt "PHP 8.4 is not marked installed by its profile" "manage-php-default-profile" "$(cat "$d/bolt-cli.log")"
 has "the post-install setup is still queued" "post-install-provision" "$(cat "$d/bolt-cli.log")"
 
