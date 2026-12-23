@@ -28,8 +28,8 @@ nok() { FAIL=$((FAIL + 1)); echo "not ok - $1${2:+  [$2]}"; }
 readonly EVIL=$'\e]0;owned\a\e[2J\xc2\x9b31m\r\xe2\x80\xae\x7f\\033[31m'
 
 mkdir -p "$T/bin"
-# curl: the "downloaded" key file.
-printf '#!/usr/bin/env bash\ncat "%s/download"\n[[ ! -e "%s/no-download" ]]\n' "$T" "$T" >"$T/bin/curl"
+# curl: the "downloaded" key file; a failure repeats the address, as curl does.
+printf '#!/usr/bin/env bash\ncat "%s/download"\n[[ -e "%s/no-download" ]] || exit 0\necho "curl: (3) URL rejected: ${*: -1}" >&2\nexit 3\n' "$T" "$T" >"$T/bin/curl"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin/ssh-keygen"
 chmod +x "$T/bin/"*
 : >"$T/download"
@@ -70,6 +70,7 @@ run "$KEY" "https://keys.example.com/id.pub"
 clean "a downloaded key file" "not an SSH public key: first line?]0;owned?"
 : >"$T/no-download"
 run "$KEY" "https://keys.example.com/${EVIL}"
+clean "the address in curl's own message" "URL rejected: https://keys.example.com/?]0;owned?"
 clean "the address of --ssh-key" "Could not download the SSH key from https://keys.example.com/?]0;owned?"
 
 # A version that dnf does not find, given where nothing else checks it.

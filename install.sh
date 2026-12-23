@@ -1817,10 +1817,15 @@ ssh_key_load() {
         return 1
     fi
     if [[ "$SSH_KEY_ARG" == https://* ]]; then
-        if ! raw=$(curl -fsSL --proto =https --proto-redir =https --max-time 30 "$SSH_KEY_ARG"); then
+        tmp=$(mktemp)
+        if ! raw=$(curl -fsSL --proto =https --proto-redir =https --max-time 30 "$SSH_KEY_ARG" 2>"$tmp"); then
+            # curl repeats the address in its own message.
+            printable_text "$(<"$tmp")"$'\n' >&2
+            rm -f "$tmp"
             print_error "Could not download the SSH key from $(shown_arg "$SSH_KEY_ARG" 200)"
             return 1
         fi
+        rm -f "$tmp"
     elif [[ "$SSH_KEY_ARG" == *://* ]]; then
         print_error "--ssh-key takes a public key or an https:// URL"
         return 1
