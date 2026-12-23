@@ -41,7 +41,12 @@ cat >"$T/bin/bolt-cli" <<'EOF'
 echo "$*" >>"$FAKE_DIR/bolt-cli.log"
 # TEST_EXIT3: the command that ends with exit status 3 (installed, but not all of it).
 if [[ -n "${TEST_EXIT3:-}" && "$*" == "$TEST_EXIT3" ]]; then
-    printf '%s\n' "It is installed, but not all of its error pages" "These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages." >&2
+    # As the panel says it, all pages in one line (ErrorPageService::deployErrorPages).
+    pages=""
+    for code in $(seq 400 428); do
+        pages+="${pages:+; }$code (Request failed with status code 500 and message: {\"error\":\"File system operation failed: EPERM: operation not permitted, rename '/var/www/error-pages/.$code.html.bolt-tmp-66dff60611de' -> '/var/www/error-pages/$code.html'\"})"
+    done
+    printf '%s\n' "MyApache is installed, but not all of its error pages" "These error pages were not written, and the previous ones stay in use: $pages. Correct the cause, then save each page again under Error Pages." >&2
     exit 3
 fi
 while IFS=$'\t' read -r pattern message; do
@@ -143,7 +148,9 @@ d=$(TEST_EXIT3='manage-my-apache --action=install' run_stage3)
 out=$(strip <"$d/out")
 has "said at the step" "WARNING: MyApache installed, but not all of it (continuing)" "$out"
 has "listed in the summary" "--- Installed, but not all of it (1) ---" "$out"
-has "with the page and what to do" "WARNING  MyApache: These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages." "$out"
+listed=$(sed -n '/^--- Installed, but not all of it/,$p' <<<"$out")
+has "with the first page" "WARNING  MyApache: These error pages were not written, and the previous ones stay in use: 400 (" "$listed"
+has "with the last page and what to do" "'/var/www/error-pages/428.html'\"}). Correct the cause, then save each page again under Error Pages." "$listed"
 hasnt "not as failed" "MyApache failed" "$out"
 hasnt "no failed steps" "Failed steps" "$out"
 has "no failed step is counted" "FAILED=0" "$(cat "$d/vars")"

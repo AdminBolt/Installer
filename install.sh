@@ -2510,10 +2510,11 @@ is_critical_step() {
 }
 
 # For a step that ended with INSTALLED_PARTLY_EXIT: a warning and a line for
-# the closing summary. bolt-cli says last what is missing and what to do.
+# the closing summary. bolt-cli says last, in one line, what is missing
+# and at its end what to do, so the line is not cut.
 record_installed_partly() {
     local desc="$1" out="$2" missing
-    missing=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-600)
+    missing=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C tr -d '[:cntrl:]')
     echo -e "${YELLOW}WARNING:${NC} $desc installed, but not all of it (continuing)"
     PARTLY_STEPS+=("${desc}: ${missing:-run bolt-cli manage-my-apache --action=status}")
 }
