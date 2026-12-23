@@ -28,6 +28,9 @@ nok() { FAIL=$((FAIL + 1)); echo "not ok - $1${2:+  [$2]}"; }
 check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else nok "$d"; fi; }
 eq() { if [[ "$2" == "$3" ]]; then ok "$1"; else nok "$1" "expected '$2', got '$3'"; fi; }
 
+# The panel's profile command as far as install.sh reads it.
+echo "--action=status : install, reapply or remove" >"$T/profile-command"
+
 # Runs $2 in a child shell with install.sh loaded and the system commands
 # faked, under install.sh's own set -e, as in a real run. Every faked call is one line in $CHILD_DIR/calls; output in $CHILD_DIR/out.
 child() {
@@ -38,6 +41,7 @@ ADMINBOLT_INSTALL_SOURCE_ONLY=1
 . "$INSTALL_SH"
 REPORT_BOLT_CONFIG="$CHILD_DIR/etc/bolt-config.ini"
 REPORT_MARKER="$CHILD_DIR/marker"
+MARIADB_PROFILE_COMMAND="$T/profile-command"
 bolt-cli() {
     echo "bolt-cli \$*" >>"$CHILD_DIR/calls"
     [[ "\$1" == admin-sso-generate ]] && echo "https://panel.example.com/sso/x"
@@ -156,8 +160,14 @@ for c in "manage-postfix --action=install" "manage-powerdns --action=install" "m
 done
 check "MariaDB skipped for database" grep -q 'MariaDB: skipped (--without=database)' "$CHILD_DIR/out"
 check "the install counts as completed" grep -q 'Installation Completed Successfully' "$CHILD_DIR/out"
-check "database: printed in Stage 3 order" diff <(printed database) <(printf '%s\n' "bolt-cli manage-mariadb --action=install --series=${DEFAULT_MARIADB_SERIES}" "bolt-php /usr/local/bolt/web/artisan bolt:manage-app --action=install --app-name=phpmyadmin" "bolt-cli manage-mariadb-default-profile --action=install")
+check "database: printed in Stage 3 order" diff <(printed database) <(printf '%s\n' "bolt-cli manage-mariadb --action=install --series=${DEFAULT_MARIADB_SERIES}" "bolt-php /usr/local/bolt/web/artisan bolt:manage-app --action=install --app-name=phpmyadmin" "bolt-cli manage-mariadb-default-profile --action=reapply")
 check "database: the README lists the printed commands" diff <(printed database) <(readme_listed database)
+
+# The settings of the panel are kept when the database server comes back.
+child stage-profile 'database_server_found() { return 1; }; rpm() { return 1; }; stage_configuration'
+check "the stored settings are applied again" ran "bolt-cli manage-mariadb-default-profile --action=reapply"
+child stage-old-panel 'database_server_found() { return 1; }; rpm() { return 1; }; MARIADB_PROFILE_COMMAND=/nonexistent; stage_configuration'
+check "a panel without reapply gets the action it knows" ran "bolt-cli manage-mariadb-default-profile --action=install"
 
 # A database server that is already here is neither removed nor hidden.
 child db-found 'detect_distribution() { echo "almalinux|9"; }; check_port_8443() { :; }; check_selinux_state() { :; }; probe_external_repositories() { :; }; curl() { :; }

@@ -152,6 +152,7 @@ LAST_STEP_RESULT=""
 # External repositories that did not answer the Stage 1 probe, by name.
 UNREACHABLE_REPOSITORIES=()
 readonly WEB_INSTALL_ROOT="/usr/local/bolt/web"
+MARIADB_PROFILE_COMMAND="${WEB_INSTALL_ROOT}/app/Console/Commands/ManageMariaDBDefaultProfile.php"
 
 # Colors
 RED='\033[0;31m'
@@ -3079,6 +3080,14 @@ stage_install_base_packages() {
 }
 
 # ---------- Stage 3: Execute bolt-cli / Install services ----------
+# The panel's MySQL settings outlive a removed database server. reapply keeps
+# them, the data folder included, and applies the Default profile only when
+# there are none; install puts the Default profile over them. A panel from
+# before reapply (--panel-version) knows install only.
+mariadb_profile_action() {
+    if grep -qs reapply "$MARIADB_PROFILE_COMMAND"; then echo reapply; else echo install; fi
+}
+
 stage_configuration() {
     print_info "Stage 3: Executing bolt-cli / post-install actions"
     run_or_fail "bolt-cli connect-bolt-agent-with-panel" "Connect bolt-agent to panel" agent_panel_connect
@@ -3160,7 +3169,7 @@ stage_configuration() {
     if ((SKIP_DATABASE)); then
         print_info "MariaDB profile skipped (${DATABASE_SKIP_REASON}): the database server's configuration is left as it is"
     else
-        run_or_warn "bolt-cli manage-mariadb-default-profile --action=install" "MariaDB profile" mariadb_profile
+        run_or_warn "bolt-cli manage-mariadb-default-profile --action=$(mariadb_profile_action)" "MariaDB profile" mariadb_profile
     fi
     if ((SKIP_APACHE)); then
         print_info "MyApache profile skipped (--skip-apache)"
