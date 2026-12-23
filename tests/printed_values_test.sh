@@ -34,12 +34,14 @@ printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin/ssh-keygen"
 chmod +x "$T/bin/"*
 : >"$T/download"
 
+# LANG only, as on a server: with LC_ALL set, install.sh would hand its own
+# LC_ALL=C on to the programs it calls.
 # $1 = shell code after install.sh is loaded, the rest its arguments. The
 # output of both streams without the installer's own colours is in $OUT.
 run() {
     local code="$1"; shift
     printf '%s\n' 'ADMINBOLT_INSTALL_SOURCE_ONLY=1; . "$INSTALL_SH"' 'REPORT_MODE=off; REPORT_MARKER=$T/marker' "$code" >"$T/child.sh"
-    (cd "$T" && env LC_ALL="${CHILD_LC:-C.UTF-8}" T="$T" INSTALL_SH="$INSTALL_SH" PATH="$T/bin:$PATH" bash "$T/child.sh" "$@") >"$T/out" 2>&1
+    (cd "$T" && env -u LC_ALL LANG=C.UTF-8 T="$T" INSTALL_SH="$INSTALL_SH" PATH="$T/bin:$PATH" bash "$T/child.sh" "$@") >"$T/out" 2>&1
     OUT=$(LC_ALL=C sed -E 's/\x1b\[(0|1|0;3[0-9]|1;3[0-9]|3[0-9])m//g' "$T/out")
 }
 # No control character but the line break, no C1 control (as a character or as

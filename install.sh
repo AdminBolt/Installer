@@ -201,7 +201,8 @@ printable_text() {
         # \x01 is free now: it is put after each whole UTF-8 character and in
         # place of each other byte, then taken away behind the characters.
         # The dot keeps the line breaks at the end of the text.
-        v=$(printf '%s.' "$v" | sed -E 's/([\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf4][\x80-\xbf]{3})|[\x80-\xff]/\1\x01/g; s/([\x80-\xbf])\x01/\1/g; s/\x01/?/g')
+        # sed gets the locale by itself: the local one above is not exported.
+        v=$(printf '%s.' "$v" | LC_ALL=C sed -E 's/([\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf4][\x80-\xbf]{3})|[\x80-\xff]/\1\x01/g; s/([\x80-\xbf])\x01/\1/g; s/\x01/?/g')
         v="${v%.}"
         v="${v//$'\xc2'[$'\x80'-$'\x9f']/?}"
         v="${v//$'\xd8\x9c'/?}"
