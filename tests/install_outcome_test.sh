@@ -42,6 +42,7 @@ echo "$*" >>"$FAKE_DIR/bolt-cli.log"
 while IFS=$'\t' read -r pattern message; do
     [[ -n "$pattern" && "$*" == *"$pattern"* ]] || continue
     printf '%s\n' "$message" >&2
+    [[ "$message" != EXIT3* ]] || exit 3
     exit 1
 done <"$FAKE_DIR/fail"
 [[ "$1" == admin-sso-generate ]] && echo "https://203.0.113.5:8443/sso/token"
@@ -85,7 +86,7 @@ run_stage3() {
         ADMINBOLT_INSTALL_SOURCE_ONLY=1 . "$INSTALL_SH"
         set +e
         report_step_start() { :; }
-        report_step_result() { :; }
+        report_step_result() { [[ "$1" != myapache ]] || echo "REPORTED=$*" >>"$dir/reported"; }
         report_fail() { :; }
         print_progress() { :; }
         check_agent_setup_at_end() { :; }
@@ -103,6 +104,7 @@ run_stage3() {
             echo "REPORT_FAILED_OPTIONAL=${REPORT_FAILED_OPTIONAL:-}"
             echo "REPORT_CUTOVER_STEPS=${REPORT_CUTOVER_STEPS:-}"
             echo "CONVERSION=${#CONVERSION_STEPS[@]}"
+            cat "$dir/reported" 2>/dev/null
         } >"$dir/vars"
     )
     echo "$dir"
@@ -130,6 +132,30 @@ out=$(strip <"$d/out")
 has "completes with warnings" "Installation Completed With Warnings" "$out"
 has "lists it as a warning" "WARNING  Redis: redis: failed to start" "$out"
 has "exit status stays 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+
+echo "# MyApache installed without one of its error pages (exit status 3)"
+d=$(run_stage3 'manage-my-apache --action=install\tEXIT3 These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages.\n')
+out=$(strip <"$d/out")
+has "said at the step" "WARNING: MyApache installed, but not all of it (continuing)" "$out"
+has "listed in the summary" "--- Installed, but not all of it (1) ---" "$out"
+has "with the page and what to do" "WARNING  MyApache: These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages." "$out"
+hasnt "not as failed" "MyApache failed" "$out"
+hasnt "no failed steps" "Failed steps" "$out"
+has "no failed step is counted" "FAILED=0" "$(cat "$d/vars")"
+has "exit status 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+has "reported as done" "REPORTED=myapache ok" "$(cat "$d/vars")"
+has "completes with warnings" "Installation Completed With Warnings" "$out"
+has "its profile is applied" "manage-my-apache-default-profile --action=install" "$(cat "$d/bolt-cli.log")"
+
+echo "# the same exit status of another step is a failure"
+d=$(run_stage3 'manage-redis --action=install\tEXIT3 Error: no package\n')
+has "failed" "WARNING  Redis: " "$(strip <"$d/out")"
+has "counted" "FAILED=1" "$(cat "$d/vars")"
+
+echo "# a failed MyApache stays a failed step"
+d=$(run_stage3 'manage-my-apache --action=install\tError: no package\n')
+has "failed" "WARNING  MyApache: Error: no package" "$(strip <"$d/out")"
+has "reported as failed" "REPORTED=myapache failed" "$(cat "$d/vars")"
 
 echo "# QA finding 2: a refused trial next to a critical failure"
 d=$(TEST_EMAIL=lukasz.n+ab1379@adminbolt.com run_stage3 'manage-mariadb\tError: Failed to download metadata for repo mariadb\nrequest-trial-license\trefused\n')

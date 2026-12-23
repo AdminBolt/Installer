@@ -104,6 +104,7 @@ The end of the install lists every step that failed, with the line of its output
 
 - MariaDB, Postfix, Dovecot or PHP 8.4 failed (critical components): `Installation Incomplete`, exit status 1.
 - Only other steps failed: `Installation Completed With Warnings`, exit status 0.
+- MyApache is installed, but an error page could not be written (`bolt-cli manage-my-apache` ends with 3): not a failed step. It is listed under `Installed, but not all of it` with what to do, and the install ends with `Installation Completed With Warnings`, exit status 0.
 - In-place conversion of a live cPanel server by bolt-migrate (`--cpanel-conversion`, or cPanel installed and `--skip-apache` given): PowerDNS, Postfix and Dovecot, and the Postfix and Dovecot profiles, cannot install while cPanel's `cpanel-pdns`, `cpanel-exim` and `cpanel-dovecot` own them. They are listed as `CONVERSION` under `Left to the conversion`, not failed, and the install ends with `Installation Completed: mail and DNS follow at cutover`, exit status 0; bolt-migrate installs them at the cutover, after it stops cPanel's services. Without cPanel's package installed the step is a failure like on any other server.
 - The install stopped early (a Stage 2 package, bolt-agent, bolt-panel, connecting the agent to the panel): the step that stopped it and the steps that failed before it, then `Installation stopped early`.
 
