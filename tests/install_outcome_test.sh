@@ -174,9 +174,9 @@ d=$(run_stage3 'manage-redis --action=install\tError: \\033]0;owned\\007\\302\\2
 eq "the reason as it is shown" "WARNING  Redis: Error: ?]0;owned?? 31m redis" "$(strip <"$d/out" | grep -a '^WARNING  Redis')"
 
 # ------------------------------------------------- jobs still running (76)
-running() { printf '%s\\tThe job is still running after 1800 status checks.\\\\nCheck it with: bolt-cli %s\\\\nJob did not complete within the expected time. Job ID: %s\\n' "$1" "$2" "$3"; }
+running() { printf '%s\\tThe job is still running after 1800 status checks.\\\\nSee whether it is done: %s\\\\nSee how the job ended: journalctl -u bolt-agent | grep %s\\\\nJob did not complete within the expected time. Job ID: %s\\n' "$1" "$2" "$3" "$3"; }
 echo "# components whose job bolt-cli stopped waiting for"
-d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-mail')manage-postfix-profiles\\tError: no such service\\nmanage-mariadb-default-profile\\tError: no server\\n")
+d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'bolt-cli manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'bolt-cli manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'bolt-cli manage-postfix --action=status' 'job-mail')manage-postfix-profiles\\tError: no such service\\nmanage-mariadb-default-profile\\tError: no server\\n")
 out=$(strip <"$d/out")
 vars=$(cat "$d/vars")
 has "said at the step" "NOTE: Postfix had not ended when the installer stopped waiting for it; the server goes on with it (continuing)" "$out"
@@ -205,14 +205,25 @@ has "the post-install setup is still queued" "post-install-provision" "$(cat "$d
 has "and that they are left to the administrator" "Nothing runs the TO DO steps by itself" "$out"
 
 echo "# the system e-mail account needs every mail service"
-d=$(run_stage3 "$(running 'manage-rspamd --action=install' 'manage-rspamd --action=status' 'job-sp')manage-system-email-account\\tError: rspamd is not installed\\n")
+d=$(run_stage3 "$(running 'manage-rspamd --action=install' 'bolt-cli manage-rspamd --action=status' 'job-sp')manage-system-email-account\\tError: rspamd is not installed\\n")
 has "it waits for Rspamd alone" "TO DO  System email: once installed (rspamd), run: bolt-cli manage-system-email-account --action=install" "$(strip <"$d/out")"
 has "and does not fail" "FAILED=0" "$(cat "$d/vars")"
-d=$(run_stage3 "$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-p')$(running 'manage-dovecot --action=install' 'manage-dovecot --action=status' 'job-d')")
+d=$(run_stage3 "$(running 'manage-postfix --action=install' 'bolt-cli manage-postfix --action=status' 'job-p')$(running 'manage-dovecot --action=install' 'bolt-cli manage-dovecot --action=status' 'job-d')")
 has "it names each one it waits for" "TO DO  System email: once installed (postfix and dovecot), run:" "$(strip <"$d/out")"
 
+echo "# a check command that has a digit in its name, and one that is not bolt-cli"
+d=$(run_stage3 "$(running 'manage-fail2ban --action=install' 'bolt-cli manage-fail2ban --action=status' 'job-f2b')$(running 'setup-hidepid' 'findmnt -n -o OPTIONS /proc | grep hidepid=' 'job-proc')$(running 'manage-mlmmj --action=install' 'manage-\\033]0;x\\007' 'job-m')")
+out=$(strip <"$d/out")
+has "Fail2Ban" "Fail2Ban: job job-f2b, check it with: bolt-cli manage-fail2ban --action=status" "$out"
+has "the /proc hardening at the end of the installation" "RUNNING  Harden /proc (hidepid): job job-proc, check it with: findmnt -n -o OPTIONS /proc | grep hidepid=" "$out"
+hasnt "it is not a failed step" "Failed steps" "$out"
+has "nor an optional failure in the report" "REPORT_FAILED_OPTIONAL=
+" "$(cat "$d/vars")
+"
+has "a command is shown without control characters" "job job-m, check it with: manage-?]0;x?" "$out"
+
 echo "# still running next to a failure: the failure decides"
-d=$(run_stage3 "$(running 'manage-redis --action=install' 'manage-redis --action=status' 'job-r')manage-postfix --action=install\\tError: no package\\n")
+d=$(run_stage3 "$(running 'manage-redis --action=install' 'bolt-cli manage-redis --action=status' 'job-r')manage-postfix --action=install\\tError: no package\\n")
 out=$(strip <"$d/out")
 has "critical failure" "CRITICAL_FAILED=1" "$(cat "$d/vars")"
 has "both are listed" "RUNNING  Redis: job job-r" "$out"

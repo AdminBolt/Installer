@@ -188,16 +188,26 @@ source_repo_segment() {
 REPO_PACKAGE="bolt-repo-1.0.7-1"
 
 # A message without the characters that drive a terminal: every control
-# character but the line break, the C1 controls and the Unicode characters
-# that turn the direction of the text, each as "?". A message can carry a
-# value from an option, a downloaded file or another program's output.
+# character but the line break, the C1 controls, the Unicode characters that
+# set or mark the direction of the text (U+061C, U+200E, U+200F, U+202A to
+# U+202E, U+2066 to U+2069) and every byte that is not UTF-8 (0x9b alone
+# starts a terminal sequence too), each as "?". A message can carry a value
+# from an option, a downloaded file or another program's output.
 printable_text() {
     local LC_ALL=C
     local v="$1"
     v="${v//[$'\x01'-$'\x09'$'\x0b'-$'\x1f'$'\x7f']/?}"
-    v="${v//$'\xc2'[$'\x80'-$'\x9f']/?}"
-    v="${v//$'\xe2\x80'[$'\xaa'-$'\xae']/?}"
-    v="${v//$'\xe2\x81'[$'\xa6'-$'\xa9']/?}"
+    if [[ "$v" == *[$'\x80'-$'\xff']* ]]; then
+        # \x01 is free now: it is put after each whole UTF-8 character and in
+        # place of each other byte, then taken away behind the characters.
+        # The dot keeps the line breaks at the end of the text.
+        v=$(printf '%s.' "$v" | sed -E 's/([\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xef][\x80-\xbf]{2}|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf4][\x80-\xbf]{3})|[\x80-\xff]/\1\x01/g; s/([\x80-\xbf])\x01/\1/g; s/\x01/?/g')
+        v="${v%.}"
+        v="${v//$'\xc2'[$'\x80'-$'\x9f']/?}"
+        v="${v//$'\xd8\x9c'/?}"
+        v="${v//$'\xe2\x80'[$'\x8e'$'\x8f'$'\xaa'-$'\xae']/?}"
+        v="${v//$'\xe2\x81'[$'\xa6'-$'\xa9']/?}"
+    fi
     printf '%s' "$v"
 }
 # The label is ours (%b, a colour); the text is printed as it is (%s), so a
@@ -2560,9 +2570,10 @@ record_failure() {
 record_still_running() {
     local desc="$1" step="$2" out="$3" job check
     job=$(sed -nE 's/.*Job ID: ([A-Za-z0-9._-]+).*/\1/p' "$out" 2>/dev/null | tail -n 1)
-    check=$(grep -oE 'bolt-cli [a-z-]+ --action=status( --[a-z-]+=[A-Za-z0-9._-]+)*' "$out" 2>/dev/null | tail -n 1)
+    # The command as bolt-cli names it (JobCompletionWaiter::reportStillRunning).
+    check=$(sed -n 's/^See whether it is done: //p' "$out" 2>/dev/null | tail -n 1)
     _print_message "${YELLOW}NOTE:${NC}" "$desc had not ended when the installer stopped waiting for it; the server goes on with it (continuing)"
-    RUNNING_STEPS+=("${desc}: job ${job:-without an ID}, check it with: ${check:-journalctl -u bolt-agent}")
+    RUNNING_STEPS+=("${desc}: job ${job:-without an ID}, check it with: $(printable_text "${check:-journalctl -u bolt-agent}")")
     report_step_running "$step"
     LAST_STEP_RESULT=running
 }

@@ -25,7 +25,7 @@ FAIL=0
 ok() { PASS=$((PASS + 1)); echo "ok - $1"; }
 nok() { FAIL=$((FAIL + 1)); echo "not ok - $1${2:+  [$2]}"; }
 
-readonly EVIL=$'\e]0;owned\a\e[2J\xc2\x9b31m\r\xe2\x80\xae\x7f\\033[31m'
+readonly EVIL=$'\e]0;owned\a\e[2J\xc2\x9b31m\r\xe2\x80\xae\x9b31m\xe2\x80\x8f\x7f\\033[31m'
 
 mkdir -p "$T/bin"
 # curl: the "downloaded" key file; a failure repeats the address, as curl does.
@@ -42,10 +42,12 @@ run() {
     (cd "$T" && env LC_ALL="${CHILD_LC:-C.UTF-8}" T="$T" INSTALL_SH="$INSTALL_SH" PATH="$T/bin:$PATH" bash "$T/child.sh" "$@") >"$T/out" 2>&1
     OUT=$(LC_ALL=C sed -E 's/\x1b\[(0|1|0;3[0-9]|1;3[0-9]|3[0-9])m//g' "$T/out")
 }
-# No control character but the line break, no C1 control, no override.
+# No control character but the line break, no C1 control (as a character or as
+# a byte of its own), nothing that sets or marks the direction of the text.
+readonly UNSAFE='[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xd8\x9c|\xe2\x80[\x8e\x8f\xaa-\xae]|\xe2\x81[\xa6-\xa9]|(^|[\x00-\x7f])[\x80-\xbf]'
 clean() {
-    if LC_ALL=C grep -qaP '[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\xaa-\xae]' <<<"$OUT"; then
-        nok "$1: no control character is printed" "$(LC_ALL=C grep -aP '[\x01-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]|\xe2\x80[\xaa-\xae]' <<<"$OUT" | head -n 2 | cat -v)"
+    if LC_ALL=C grep -qaP "$UNSAFE" <<<"$OUT"; then
+        nok "$1: no control character is printed" "$(LC_ALL=C grep -aP "$UNSAFE" <<<"$OUT" | head -n 2 | cat -v)"
     else ok "$1: no control character is printed"; fi
     if grep -qaF -- "$2" <<<"$OUT"; then ok "$1: the value is still shown"; else nok "$1: the value is still shown" "$(head -n 3 <<<"$OUT" | cat -v)"; fi
 }
@@ -84,8 +86,22 @@ for kind in error info success progress; do
     clean "print_${kind}" 'a?]0;owned??[2J?31m'
     if grep -qaF -- '\033[31m' <<<"$OUT"; then ok "print_${kind}: a typed escape sequence stays text"; else nok "print_${kind}: a typed escape sequence stays text"; fi
 done
-run $'print_info "100% \u2013 za\u017c\u00f3\u0142\u0107"' x
-if grep -qaF -- $'100% \u2013 za\u017c\u00f3\u0142\u0107' <<<"$OUT"; then ok "other text is printed as it is"; else nok "other text is printed as it is" "$OUT"; fi
+# $1 = name, $2 = text, $3 = how printable_text returns it, line breaks at the end included.
+printable() {
+    run 'printable_text "$1"' "$2"
+    if cmp -s <(printf '%s' "$3") "$T/out"; then ok "$1"; else nok "$1" "$(od -An -tx1 "$T/out" | tr -d '\n')"; fi
+}
+for mark in d89c e2808e e2808f e280aa e280ab e280ac e280ad e280ae e281a6 e281a7 e281a8 e281a9; do
+    printf -v char '%b' "$(sed 's/../\\x&/g' <<<"$mark")"
+    printable "the direction mark ${mark} is replaced" "a${char}b" "a?b"
+done
+for byte in 80 85 8d 90 9b 9d 9f a0 c5 e2 ff; do
+    printf -v char '%b' "\\x${byte}"
+    printable "the byte ${byte} on its own is replaced" "a${char}b" "a?b"
+    printable "also behind a letter that ends with 9b" $'\xc5\x9b'"${char}${char}b" $'\xc5\x9b??b'
+done
+printable "an overlong form of an escape sequence is replaced" $'a\xc0\x9b[2J\xe0\x82\x9b[2J' 'a??[2J???[2J'
+printable "other text and its line breaks stay as they are" $'100% \xe2\x80\x93 \xc5\x9bcie\xc5\xbcka \xd8\xa7 \xe2\x81\xb0 \xf0\x9f\x9b\xa0\nend\n\n' $'100% \xe2\x80\x93 \xc5\x9bcie\xc5\xbcka \xd8\xa7 \xe2\x81\xb0 \xf0\x9f\x9b\xa0\nend\n\n'
 
 echo
 echo "passed: $PASS, failed: $FAIL"
