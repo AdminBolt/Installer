@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Tests for what the end of an install says and how it exits (AB-1379), and
-# for steps that wait for an external repository (AB-472). No network, no
+# for steps that wait for an external repository (AB-472), and for the local
+# install log (AB-2233). No network, no
 # root: bolt-cli, semanage, curl and the rest are fakes on PATH, and
 # install.sh is loaded with ADMINBOLT_INSTALL_SOURCE_ONLY=1 so the install
 # itself never runs; single functions and stage_configuration are called.
@@ -347,6 +348,271 @@ has "Redis stays a warning" "WARNING  Redis: redis: failed to start" "$out"
 has "Postfix is still left to the conversion" "CONVERSION  Postfix:" "$out"
 has "the install is incomplete" "Installation Incomplete: critical components failed" "$out"
 has "exit status 1" "CRITICAL_FAILED=1" "$(cat "$d/vars")"
+
+# ---------------------------------------------------------------------------
+# The local install log (AB-2233): the real main() with the stages replaced,
+# once through pipes and once at a terminal. REPORT_EUID fakes root and the log
+# goes to a temporary directory.
+# ---------------------------------------------------------------------------
+check() { local n="$1"; shift; if "$@"; then ok "$n"; else nok "$n"; fi; }
+# Not cmp: diffutils may be missing where this runs.
+same_bytes() { [[ "$(sha256sum <"$1")" == "$(sha256sum <"$2")" ]]; }
+file_has() { if grep -qF -e "$2" "$3"; then ok "$1"; else nok "$1" "'$2' not in $(cat "$3" 2>/dev/null)"; fi; }
+file_lacks() { if grep -qF -e "$2" "$3"; then nok "$1" "'$2' in $(grep -F -e "$2" "$3")"; else ok "$1"; fi; }
+
+# script_for <name> <body of Stage 1> [extra setup]: a run of the real main
+# whose first stage is the body. The log is $T/<name>/log.
+script_for() {
+    local d="$T/$1"
+    mkdir -p "$d"
+    cat >"$d/run.sh" <<EOF
+export ADMINBOLT_INSTALL_SOURCE_ONLY=1
+source "$INSTALL_SH"
+REPORT_EUID=0; INSTALL_LOG="$d/log"; REPORT_MARKER="$d/marker"; D="$d"
+time_section_end() { :; }; time_total_end() { :; }; report_readiness_check() { :; }
+stage_install_base_packages() { :; }; stage_configuration() { :; }
+stage_prerequisites() {
+$2
+}
+${3:-}
+main --no-telemetry "\$@"
+EOF
+}
+# run <name> [main arguments]: stdout and stderr to files of their own.
+run() {
+    local d="$T/$1"
+    shift
+    bash "$d/run.sh" "$@" >"$d/out" 2>"$d/err" </dev/null
+    RC=$?
+}
+# tty_run <name> [main arguments]: at a terminal; what it showed goes to out.
+tty_run() {
+    local d="$T/$1"
+    shift
+    python3 -c 'import os, pty, sys
+status = pty.spawn(sys.argv[1:])
+sys.exit(os.waitstatus_to_exitcode(status))' bash "$d/run.sh" "$@" >"$d/out" </dev/null
+    RC=$?
+}
+# The log without the header and the timestamps.
+body() { grep -v '^=====' "$1" | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z //'; }
+NO_LOG='install_log_start() { :; }'
+
+# ---------------------------------------------------------------------------
+# What the screen shows and how the run ends do not change
+# ---------------------------------------------------------------------------
+STAGE='
+    print_info "to stdout"
+    echo "to stderr" >&2
+    print_success "stdout again"
+    printf "Downloading 10%%\rDownloading 100%%\n"
+    if [[ -t 1 ]]; then echo "stdout is a terminal"; fi
+    if [[ -t 2 ]]; then echo "stderr is a terminal"; fi
+    printf "no newline at the end"
+    exit "${WANT_RC:-0}"'
+script_for same "$STAGE"
+script_for same-off "$STAGE" "$NO_LOG"
+for rc in 0 3; do
+    export WANT_RC=$rc
+    run same
+    eq "pipes, exit $rc: exit code" "$rc" "$RC"
+    run same-off
+    cp "$T/same/out" "$T/same/seen"
+    # A failed run adds the path of the log and nothing else.
+    ((rc == 0)) || printf '\nThe full log of this install is in %s\n' "$T/same/log" >>"$T/same-off/out"
+    check "pipes, exit $rc: stdout byte for byte" same_bytes "$T/same-off/out" "$T/same/seen"
+    check "pipes, exit $rc: stderr byte for byte" same_bytes "$T/same-off/err" "$T/same/err"
+    tty_run same
+    eq "terminal, exit $rc: exit code" "$rc" "$RC"
+    cp "$T/same/out" "$T/same/seen"
+    tty_run same-off
+    ((rc == 0)) || printf '\r\nThe full log of this install is in %s\r\n' "$T/same/log" >>"$T/same-off/out"
+    check "terminal, exit $rc: screen byte for byte" same_bytes "$T/same-off/out" "$T/same/seen"
+    file_has "terminal, exit $rc: stdout stays a terminal" "stdout is a terminal" "$T/same/seen"
+    file_has "terminal, exit $rc: stderr stays a terminal" "stderr is a terminal" "$T/same/seen"
+done
+unset WANT_RC
+
+# ---------------------------------------------------------------------------
+# What the log holds
+# ---------------------------------------------------------------------------
+script_for content "$STAGE"
+run content
+log="$T/content/log"
+eq "mode 0600" 600 "$(stat -c %a "$log")"
+eq "owned by the user that installs (root on a server)" "$(id -u)" "$(stat -c %u "$log")"
+file_has "stderr is in the log" "to stderr" "$log"
+file_has "the notice printed before the first stage is in the log" "Install report is off" "$log"
+file_has "a redrawn line is kept as it ended" "Z Downloading 100%" "$log"
+file_lacks "not as it was before" "Downloading 10%D" "$log"
+file_has "an unterminated last line is kept" "no newline at the end" "$log"
+check "no escape characters" bash -c '! grep -q $'\''\e'\'' "$1"' _ "$log"
+check "every line after the header has a UTC timestamp" \
+    bash -c '! tail -n +2 "$1" | grep -qvE "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z "' _ "$log"
+header_re='^===== AdminBolt install started [0-9-]{10}T[0-9:]{8}Z, install ID [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} =====$'
+check "header with start time and install ID, also with --no-telemetry" grep -qE "$header_re" <(head -n 1 "$log")
+
+# A second run appends.
+first=$(cat "$log")
+chmod 644 "$log"
+run content
+eq "a second run keeps the first" "$first" "$(head -n "$(wc -l <<<"$first")" "$log")"
+eq "a second run: two headers" 2 "$(grep -cE "$header_re" "$log")"
+eq "a second run: two install IDs" 2 "$(grep -E "$header_re" "$log" | awk '{print $(NF-1)}' | sort -u | wc -l)"
+eq "a second run restores mode 0600" 600 "$(stat -c %a "$log")"
+
+# With the install report on, the header carries the ID that is reported.
+script_for reported 'echo "REPORTED=$INSTALL_ID"' '_report_install_timer() { :; }
+REPORT_DIR="$D/spool"; REPORT_URL=http://127.0.0.1:1/x; REPORT_DEFAULT_URL="$REPORT_URL"'
+sed -i 's/^main --no-telemetry /main /' "$T/reported/run.sh"
+run reported
+id=$(sed -n 's/^REPORTED=//p' "$T/reported/out")
+check "report on: there is an install ID" test -n "$id"
+file_has "report on: the header has the reported install ID" "install ID ${id} =====" "$T/reported/log"
+
+# ---------------------------------------------------------------------------
+# Passwords, keys and sign-in links
+# ---------------------------------------------------------------------------
+SECRET=S3cretValue
+cat >"$T/secrets.txt" <<EOF
+https://203.0.113.7:8443/admin/sso-login/${SECRET}1
+https://panel.example.com:8443/reseller/sso-login/${SECRET}2
+https://example.com/login?token=${SECRET}3
+password=${SECRET}4
+DB_PASSWORD="${SECRET}5 with space"
++ MYSQL_PWD_SECRET=${SECRET}6
+APP_KEY=base64:${SECRET}7
+licence_key: ${SECRET}8
+--password ${SECRET}9
+--license-key=${SECRET}10
+redis://admin:${SECRET}11/a@b@127.0.0.1:6379
+ALTER USER 'root'@'localhost' IDENTIFIED BY '${SECRET}12';
+Authorization: Bearer ${SECRET}13
+{"api_key": "${SECRET}14"}
+Could not download the SSH key from https://keys.example.com/${SECRET}15
+-----BEGIN OPENSSH PRIVATE KEY-----
+${SECRET}16
+-----END OPENSSH PRIVATE KEY-----
+'password' => '${SECRET}17',
+after the key
+EOF
+cat >"$T/plain.txt" <<'EOF'
+Password: the one you set in the setup wizard that opens with the link above
+Reset the admin password:  bolt-cli reset-admin-account-password
+SSH password login for root left on: sshd did not reload
+set [dbservers.mariadb] user= and password= there
+(MariaDB-server, /root/.my.cnf [client] user= and password=) copied into
+  passwd-0.80-12.el9.x86_64
+--ssh-key=<public key|https URL>
+New one-time sign-in link: bolt-cli admin-sso-generate
+https://mirror.adminbolt.com/pulp/content/adminbolt/processors/x.rpm
+EOF
+script_for secrets 'cat "'"$T"'/secrets.txt" "'"$T"'/plain.txt"'
+run secrets
+log="$T/secrets/log"
+file_lacks "no secret reaches the log" "$SECRET" "$log"
+eq "the screen still shows them all" 17 "$(grep -o "${SECRET}[0-9]*" "$T/secrets/out" | wc -l)"
+file_has "a removed sign-in link is marked" "<sign-in link removed>" "$log"
+file_has "the line after a private key is kept" "after the key" "$log"
+while IFS= read -r line; do
+    file_has "kept as printed: $line" "$line" "$log"
+done <"$T/plain.txt"
+
+# The closing banner of the real Stage 3 prints the link this way.
+script_for banner 'echo -e "${BOLD}${CYAN}--- Access ---${NC}\n${GREEN}Admin Panel:${NC}\n${BOLD}https://198.51.100.2:8443/admin/sso-login/'"$SECRET"'${NC}\n"'
+run banner
+file_lacks "banner: the sign-in link is not logged" "$SECRET" "$T/banner/log"
+
+# ---------------------------------------------------------------------------
+# A log that cannot be written does not stop the install
+# ---------------------------------------------------------------------------
+BIG='
+    for i in $(seq 1 200); do echo "line $i ........................................"; done
+    exit "${WANT_RC:-0}"'
+# The file size limit stands in for a full disk: the writes fail part way.
+script_for full "$BIG" 'ulimit -f 2'
+for rc in 0 3; do
+    rm -f "$T/full/log"
+    WANT_RC=$rc bash "$T/full/run.sh" </dev/null 2>"$T/full/err" | cat >"$T/full/out"
+    eq "disk full part way, exit $rc: same exit code" "$rc" "${PIPESTATUS[0]}"
+    file_has "disk full part way, exit $rc: all output still shown" "line 200 " "$T/full/out"
+    check "disk full part way, exit $rc: the log did stop short" bash -c '! grep -q "line 200 " "$1"' _ "$T/full/log"
+done
+
+script_for nodir 'echo ran' 'INSTALL_LOG="$D/no/such/log"'
+run nodir
+eq "log cannot be opened: exit code" 0 "$RC"
+file_has "log cannot be opened: the install goes on" "ran" "$T/nodir/out"
+file_has "log cannot be opened: says so" "cannot be written; this install goes on without a log" "$T/nodir/out"
+
+script_for nopython 'echo ran' 'python3() { return 127; }'
+run nopython
+eq "no python3: exit code" 0 "$RC"
+file_has "no python3: the install goes on" "ran" "$T/nopython/out"
+
+# A link at the path is not followed.
+for kind in symbolic hard; do
+    script_for "link-$kind" 'echo ran'
+    echo original >"$T/link-$kind/target"
+    chmod 644 "$T/link-$kind/target"
+    if [[ $kind == symbolic ]]; then ln -s target "$T/link-$kind/log"; else ln "$T/link-$kind/target" "$T/link-$kind/log"; fi
+    run "link-$kind"
+    eq "$kind link: exit code" 0 "$RC"
+    eq "$kind link: the target is not written" original "$(cat "$T/link-$kind/target")"
+    eq "$kind link: the target keeps its mode" 644 "$(stat -c %a "$T/link-$kind/target")"
+done
+
+script_for fifo 'echo ran'
+mkfifo "$T/fifo/log"
+timeout 20 bash "$T/fifo/run.sh" >"$T/fifo/out" 2>&1 </dev/null
+eq "a pipe at the path does not hang the install" 0 "$?"
+
+# ---------------------------------------------------------------------------
+# A process left behind
+# ---------------------------------------------------------------------------
+script_for background '
+    (sleep 8; echo "from the background") &
+    echo $! >"$D/bg.pid"'
+start=$SECONDS
+bash "$T/background/run.sh" >"$T/background/out" 2>&1 </dev/null
+eq "background: exit code" 0 "$?"
+check "background: does not delay the end of the installer" test $((SECONDS - start)) -lt 6
+bg=$(cat "$T/background/bg.pid")
+check "background: still running" kill -0 "$bg"
+check "background: does not hold the log open" \
+    bash -c '! ls -l "/proc/$1/fd" | grep -qF "$2"' _ "$bg" "$T/background/log"
+for _ in $(seq 1 60); do grep -q "from the background" "$T/background/out" && break; sleep 0.2; done
+file_has "background: what it prints later is still shown" "from the background" "$T/background/out"
+file_lacks "background: and is not added to the log" "from the background" "$T/background/log"
+
+# ---------------------------------------------------------------------------
+# Signals, refused arguments, image builds
+# ---------------------------------------------------------------------------
+script_for killed 'echo before; kill -TERM $$; sleep 1; echo after'
+script_for killed-off 'echo before; kill -TERM $$; sleep 1; echo after' "$NO_LOG"
+run killed
+with=$RC
+run killed-off
+eq "killed by TERM: same exit status" "$RC" "$with"
+for _ in $(seq 1 25); do grep -q "Z before" "$T/killed/log" && break; sleep 0.2; done
+file_has "killed by TERM: the log has what was shown" "Z before" "$T/killed/log"
+
+script_for refused 'echo not-reached'
+run refused --nonsense
+eq "refused argument: exit code" 1 "$RC"
+file_has "refused argument: the error is in the log" 'Unknown option "--nonsense"' "$T/refused/log"
+eq "refused argument: the path of the log is the last line" \
+    "The full log of this install is in $T/refused/log" "$(tail -n 1 "$T/refused/out")"
+
+script_for image 'echo ran' '_report_new_uuid() { echo "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"; }'
+run image --channel=image-build
+eq "image build: exit code" 0 "$RC"
+check "image build: no log" test ! -e "$T/image/log"
+file_lacks "image build: no install ID shown or kept" "a1b2c3d4" "$T/image/out"
+
+script_for notroot 'echo ran' 'REPORT_EUID=1000'
+run notroot
+check "not root: no log" test ! -e "$T/notroot/log"
 
 echo "# $PASS passed, $FAIL failed"
 ((FAIL == 0))

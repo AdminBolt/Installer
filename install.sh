@@ -874,6 +874,11 @@ report_on_exit() {
         print_failure_summary
         echo -e "${BOLD}${RED}Installation stopped early (exit status ${rc}).${NC}"
     fi
+    # AB-2233: the path of the log is the last line of a failed install.
+    if ((rc != 0)) && [[ -n "$INSTALL_LOG_PID" ]]; then
+        printf '\nThe full log of this install is in %s\n' "$INSTALL_LOG"
+    fi
+    install_log_finish
     if [[ -n "$REPORT_SIGNAL" ]]; then
         trap - "$REPORT_SIGNAL"
         kill -s "$REPORT_SIGNAL" "$$"
@@ -1027,7 +1032,8 @@ _report_init() {
     if [[ -n "${ADMINBOLT_INSTALL_REPORT_URL:-}" ]]; then
         REPORT_URL=$(_report_clean "$ADMINBOLT_INSTALL_REPORT_URL" "$REPORT_URL_RE" "$REPORT_URL")
     fi
-    INSTALL_ID=$(_report_new_uuid) || { INSTALL_ID=""; return 0; }
+    # The ID the local log was started with (AB-2233), when there is one.
+    INSTALL_ID=${INSTALL_LOG_ID:-$(_report_new_uuid)} || { INSTALL_ID=""; return 0; }
     REPORT_REV=$(_report_installer_rev)
     if [[ "$REPORT_EUID" -ne 0 ]]; then
         REPORT_MODE="deferred"
@@ -4076,6 +4082,253 @@ agent_db_credentials_from_my_cnf() {
     return 0
 }
 
+# ---------------------------------------------------------------------------
+# Local install log (AB-2233)
+#
+# Everything a run shows, stdout and stderr, is also written to INSTALL_LOG:
+# root only, one UTC timestamp per line, no colour codes, passwords, keys and
+# sign-in links removed. A later run appends. Nothing of it is sent anywhere,
+# so --no-telemetry does not turn it off. An image build writes none: the file
+# and its install ID would end up on every server booted from the image.
+#
+# A small relay process stands between the installer and its output. It hands
+# over a terminal where the installer had a terminal and a pipe where it had
+# none, so what is on the screen stays as it was. Only the relay has the log
+# open: a process the installer leaves behind gets the terminal or pipe, never
+# the log, and the relay keeps passing its output on after the installer ends.
+# A log that cannot be written never stops the install.
+# ---------------------------------------------------------------------------
+INSTALL_LOG="/var/log/bolt-install.log"
+INSTALL_LOG_ID=""
+INSTALL_LOG_PID=""
+INSTALL_LOG_ACK=""
+
+# Starts the relay and points stdout and stderr at it.
+install_log_start() {
+    local channels="" pid="" out="" err="" ack=""
+    [[ "$REPORT_CHANNEL_ARG" != image-build ]] || return 0
+    # Not root: the install stops at its first check, and /var/log is root's.
+    ((REPORT_EUID == 0)) || return 0
+    INSTALL_LOG_ID=$(_report_new_uuid) || INSTALL_LOG_ID=""
+    { channels=$(python3 -I - "$INSTALL_LOG" "${INSTALL_LOG_ID:-unknown}" "$$" 2>/dev/null <<'PY'
+import fcntl, os, re, select, signal, stat, sys, termios, time
+
+path, install_id, shell_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+
+def utc():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+class Log:
+    def __init__(self):
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+        self.fd = os.open(path, flags, 0o600)
+        info = os.fstat(self.fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError('not a plain file')
+        os.fchown(self.fd, os.geteuid(), os.getegid())
+        os.fchmod(self.fd, 0o600)
+
+    def write(self, text):
+        data = text.encode('utf-8', 'replace')
+        try:
+            while data and self.fd is not None:
+                data = data[os.write(self.fd, data):]
+        except OSError:
+            self.close()
+
+    def close(self):
+        if self.fd is not None:
+            fd, self.fd = self.fd, None
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+ESCAPES = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[()][0-9A-Za-z]|[@-_=>78])')
+CONTROLS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+NAME = r'[\w.-]*(?:passw(?:or)?d|secret|token|api[_-]?key|app_(?:previous_)?keys?|licen[cs]e[_-]?key)[\w-]*'
+SECRETS = [(re.compile(pattern, re.I), replacement) for pattern, replacement in (
+    (r'https?://\S*(?:[/?&_-]sso[-_/]|[?&](?:token|signature|sig|key|password|auth)=)[^\s\x27"]*', '<sign-in link removed>'),
+    (r'\b([a-z][a-z0-9+.-]*://)[^\s/]*:\S*@', r'\1<removed>@'),
+    (r'(Could not download the SSH key from )\S.*', r'\1<address removed>'),
+    (r'(IDENTIFIED BY\s+)\x27[^\x27]*\x27', r"\1'<removed>'"),
+    (r'(Authorization\s*[:=]\s*)\S.*', r'\1<removed>'),
+    (r'(--(?:password|passwd|token|secret|api-key|license-key|activation-?key)(?:=|\s+))(?![<\[])\S+', r'\1<removed>'),
+    (r'(' + NAME + r'["\x27]?(?:=| = |\s*=>\s*))(?![\s<)\]])("[^"]*"|\x27[^\x27]*\x27|\S+)', r'\1<removed>'),
+    (r'("' + NAME + r'"\s*:\s*)"[^"]*"', r'\1"<removed>"'),
+    (r'(' + NAME + r'\s*:\s+)\S+\s*$', r'\1<removed>'),
+)]
+KEY_BEGIN = re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----')
+KEY_END = re.compile(r'-----END [A-Z0-9 ]*PRIVATE KEY-----')
+
+
+class Channel:
+    def __init__(self, orig):
+        self.orig, self.line, self.since, self.in_key = orig, b'', None, False
+        self.terminal = os.isatty(orig)
+        if self.terminal:
+            self.read, self.write = os.openpty()
+            modes = termios.tcgetattr(self.write)
+            modes[1] &= ~termios.OPOST  # the real terminal translates the newlines
+            termios.tcsetattr(self.write, termios.TCSANOW, modes)
+            self.resize()
+        else:
+            self.read, self.write = os.pipe()
+
+    def resize(self):
+        if self.terminal:
+            try:
+                size = fcntl.ioctl(self.orig, termios.TIOCGWINSZ, b'\0' * 8)
+                fcntl.ioctl(self.read, termios.TIOCSWINSZ, size)
+            except OSError:
+                pass
+
+    def target(self, pid):
+        return os.ttyname(self.write) if self.terminal else '/proc/%d/fd/%d' % (pid, self.write)
+
+    def forward(self, data):
+        view = memoryview(data)
+        while view:
+            try:
+                view = view[os.write(self.orig, view):]
+            except BlockingIOError:
+                select.select([], [self.orig], [])
+
+    def record(self, data):
+        if self.since is None:
+            self.since = utc()
+        parts = (self.line + data).split(b'\n')
+        self.line = parts.pop()
+        for part in parts:
+            self.emit(part)
+        if len(self.line) > 65536:
+            self.flush()
+
+    def flush(self):
+        if self.line:
+            part, self.line = self.line, b''
+            self.emit(part)
+
+    def emit(self, raw):
+        stamp, self.since = self.since or utc(), None
+        # A progress bar redraws its line after "\r": keep what stayed on screen.
+        shown = [CONTROLS.sub('', ESCAPES.sub('', s)) for s in raw.decode('utf-8', 'replace').split('\r')]
+        text = ([s for s in shown if s] or [''])[-1]
+        if self.in_key or KEY_BEGIN.search(text):
+            if not self.in_key:
+                log.write('%s <private key removed>\n' % stamp)
+            self.in_key = not KEY_END.search(text)
+            return
+        for pattern, replacement in SECRETS:
+            text = pattern.sub(replacement, text)
+        log.write('%s %s\n' % (stamp, text))
+
+
+log = Log()
+log.write('===== AdminBolt install started %s, install ID %s =====\n' % (utc(), install_id))
+if log.fd is None:
+    sys.exit(1)
+
+flags = set()
+signal.signal(signal.SIGUSR1, lambda *_: flags.add('attached'))
+signal.signal(signal.SIGUSR2, lambda *_: flags.add('finish'))
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGXFSZ):
+    signal.signal(number, signal.SIG_IGN)
+
+# 3 and 4 are the installer's stdout and stderr. When both are one file they
+# share a channel, which keeps the lines of the two in order.
+out = Channel(3)
+one = os.fstat(3)
+two = os.fstat(4)
+err = out if (one.st_dev, one.st_ino) == (two.st_dev, two.st_ino) else Channel(4)
+channels = {c.read: c for c in (out, err)}
+ack_read, ack_write = os.pipe()
+
+pid = os.fork()
+if pid:
+    print(pid, out.target(pid), err.target(pid), '/proc/%d/fd/%d' % (pid, ack_read), flush=True)
+    os._exit(0)
+
+os.setsid()
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+
+
+def pump(fd):
+    channel = channels[fd]
+    try:
+        data = os.read(fd, 65536)
+    except OSError:  # a terminal every writer has closed
+        data = b''
+    if data:
+        channel.record(data)
+        try:
+            channel.forward(data)
+        except OSError:
+            data = b''  # the reader is gone: closing tells the writers, as before
+    if not data:
+        channel.flush()
+        os.close(fd)
+        del channels[fd]
+
+
+attached = finished = False
+while channels:
+    for fd in select.select(list(channels), [], [], 0.1)[0]:
+        pump(fd)
+    for channel in channels.values():
+        channel.resize()
+    if not attached and 'attached' in flags:
+        attached = True
+        for channel in channels.values():
+            os.close(channel.write)
+    elif not attached:
+        try:
+            os.kill(shell_pid, 0)
+        except ProcessLookupError:
+            break
+    if not finished and 'finish' in flags:
+        finished = True
+        deadline = time.monotonic() + 2
+        while channels and time.monotonic() < deadline:
+            ready = select.select(list(channels), [], [], 0.1)[0]
+            if not ready:
+                break
+            for fd in ready:
+                pump(fd)
+        for channel in channels.values():
+            channel.flush()
+        log.close()
+        os.write(ack_write, b'\n')
+PY
+    ) || channels=""; } 3>&1 4>&2 || channels=""
+    read -r pid out err ack <<<"$channels" || true
+    if [[ -z "$ack" ]] || ! { : >>"$out" && : >>"$err"; } 2>/dev/null; then
+        [[ -z "$pid" ]] || kill -KILL "$pid" 2>/dev/null || true
+        print_info "${INSTALL_LOG} cannot be written; this install goes on without a log."
+        return 0
+    fi
+    exec >>"$out" 2>>"$err"
+    kill -USR1 "$pid" 2>/dev/null || true
+    INSTALL_LOG_PID="$pid"
+    INSTALL_LOG_ACK="$ack"
+}
+
+# Waits, at most five seconds, until the log is complete and closed.
+install_log_finish() {
+    local fd
+    [[ -n "$INSTALL_LOG_PID" ]] || return 0
+    if { exec {fd}<"$INSTALL_LOG_ACK"; } 2>/dev/null; then
+        if kill -USR2 "$INSTALL_LOG_PID" 2>/dev/null; then read -r -t 5 -u "$fd" _ || true; fi
+        exec {fd}<&-
+    fi
+    INSTALL_LOG_PID=""
+}
+
 # ---------- Main ----------
 print_usage() {
     echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp,database>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
@@ -4245,6 +4498,8 @@ main() {
         PREVIOUS_ARG="$arg"
     done
 
+    # Before report_init, so that its notice is in the log as well.
+    install_log_start
     # Install report: ID, start event, signal traps and the one EXIT trap.
     report_init
     report_step_start parse_arguments
