@@ -41,7 +41,8 @@ cat >"$T/bin/bolt-cli" <<'EOF'
 echo "$*" >>"$FAKE_DIR/bolt-cli.log"
 while IFS=$'\t' read -r pattern message; do
     [[ -n "$pattern" && "$*" == *"$pattern"* ]] || continue
-    printf '%s\n' "$message" >&2
+    printf '%b\n' "$message" >&2
+    [[ "$message" == *"Job did not complete within the expected time"* ]] && exit 76
     exit 1
 done <"$FAKE_DIR/fail"
 [[ "$1" == admin-sso-generate ]] && echo "https://203.0.113.5:8443/sso/token"
@@ -101,6 +102,8 @@ run_stage3() {
             echo "FAILED=${#FAILED_STEPS[@]}"
             echo "DEFERRED=${DEFERRED_STEPS[*]:-}"
             echo "REPORT_FAILED_OPTIONAL=${REPORT_FAILED_OPTIONAL:-}"
+            echo "REPORT_FAILED_REQUIRED=${REPORT_FAILED_REQUIRED:-}"
+            echo "REPORT_RUNNING_STEPS=${REPORT_RUNNING_STEPS:-}"
             echo "REPORT_CUTOVER_STEPS=${REPORT_CUTOVER_STEPS:-}"
             echo "CONVERSION=${#CONVERSION_STEPS[@]}"
         } >"$dir/vars"
@@ -165,6 +168,41 @@ has "names the step that stopped it" "STOPPED  Connect bolt-agent to panel: fail
 has "lists the step that failed before" "WARNING  Redis: redis: failed to start" "$out"
 has "says it stopped early" "Installation stopped early (exit status 1)." "$out"
 hasnt "nothing after the stop ran" "not reached" "$out"
+
+echo "# an escape sequence in a step's own error is not printed"
+d=$(run_stage3 'manage-redis --action=install\tError: \\033]0;owned\\007\\302\\233 31m redis\n')
+eq "the reason as it is shown" "WARNING  Redis: Error: ?]0;owned?? 31m redis" "$(strip <"$d/out" | grep -a '^WARNING  Redis')"
+
+# ------------------------------------------------- jobs still running (76)
+running() { printf '%s\\tThe job is still running after 1800 status checks.\\\\nCheck it with: bolt-cli %s\\\\nJob did not complete within the expected time. Job ID: %s\\n' "$1" "$2" "$3"; }
+echo "# components whose job bolt-cli stopped waiting for"
+d=$(run_stage3 "$(running 'manage-php --action=install --php-version=8.4' 'manage-php --action=status --php-version=8.4' 'job-php')$(running 'manage-mariadb --action=install' 'manage-mariadb --action=status' 'job-db')$(running 'manage-postfix --action=install' 'manage-postfix --action=status' 'job-mail')")
+out=$(strip <"$d/out")
+vars=$(cat "$d/vars")
+has "said at the step" "NOTE: Postfix is still running on the server and has not failed (continuing)" "$out"
+has "the summary counts them" "--- Still running on the server (3) ---" "$out"
+has "and names job and command" "RUNNING  PHP 8.4: job job-php, check it with: bolt-cli manage-php --action=status --php-version=8.4" "$out"
+has "for the database with its series" ": job job-db, check it with: bolt-cli manage-mariadb --action=status" "$out"
+has "the install completes" "Installation Completed: some parts are still running" "$out"
+hasnt "nothing failed" "Failed steps" "$out"
+has "exit status 0" "CRITICAL_FAILED=0" "$vars"
+has "no failed step" "FAILED=0" "$vars"
+has "no optional failure in the report" "REPORT_FAILED_OPTIONAL=
+" "$vars
+"
+has "no required failure in the report" "REPORT_FAILED_REQUIRED=
+" "$vars
+"
+has "the readiness check knows them" "REPORT_RUNNING_STEPS=mariadb postfix php84" "$vars"
+hasnt "PHP 8.4 is not marked installed by its profile" "manage-php-default-profile" "$(cat "$d/bolt-cli.log")"
+has "the post-install setup is still queued" "post-install-provision" "$(cat "$d/bolt-cli.log")"
+
+echo "# still running next to a failure: the failure decides"
+d=$(run_stage3 "$(running 'manage-redis --action=install' 'manage-redis --action=status' 'job-r')manage-postfix --action=install\\tError: no package\\n")
+out=$(strip <"$d/out")
+has "critical failure" "CRITICAL_FAILED=1" "$(cat "$d/vars")"
+has "both are listed" "RUNNING  Redis: job job-r" "$out"
+hasnt "Redis is not among the failed" "WARNING  Redis" "$out"
 
 # ---------------------------------------------------------------- AB-472
 echo "# PHP 8.4 while Remi cannot be reached (bolt-agent says so)"

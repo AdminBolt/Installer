@@ -114,6 +114,14 @@ STOPPED_STEP=""
 # on its own once the repository answers (post-install setup on the
 # dashboard). "<step>: <what it waits for>".
 DEFERRED_STEPS=()
+# Steps whose job was still running on the server when bolt-cli stopped
+# waiting for it: bolt-cli then exits with STILL_RUNNING_EXIT (App\Services\
+# Console\JobCompletionWaiter::EXIT_STILL_RUNNING in the panel; an older
+# panel never does). Neither a failure nor a success: the job goes on, the
+# closing summary says how to check it, and the install report does not name
+# the step. "<step>: <job and command>".
+RUNNING_STEPS=()
+readonly STILL_RUNNING_EXIT=76
 # AB-2480: bolt-migrate converts a live cPanel server in place by running
 # this installer next to cPanel. There cPanel's own packages still own mail
 # and DNS, so dnf cannot install AdminBolt's (cpanel-exim obsoletes postfix,
@@ -147,7 +155,7 @@ readonly CPANEL_OWNED_STEPS=(
 readonly CPANEL_SKIPPED_STEPS=(powerdns postfix postfix_profiles dovecot dovecot_profiles system_email)
 # Steps left to the conversion, "<step>: <why>", listed in the closing summary.
 CONVERSION_STEPS=()
-# Outcome of the last run_or_warn: ok, failed, deferred or conversion.
+# Outcome of the last run_or_warn: ok, failed, running, deferred or conversion.
 LAST_STEP_RESULT=""
 # External repositories that did not answer the Stage 1 probe, by name.
 UNREACHABLE_REPOSITORIES=()
@@ -176,20 +184,37 @@ source_repo_segment() {
 }
 REPO_PACKAGE="bolt-repo-1.0.7-1"
 
-print_error() { echo -e "${RED}ERROR:${NC} $1" >&2; }
-# A value the user typed, made safe to show in a message: cut to 40
-# characters, anything unprintable as "?". Print the result with %s, never
-# through print_error or echo -e, so escape sequences are not interpreted.
+# A message without the characters that drive a terminal: every control
+# character but the line break, the C1 controls and the Unicode characters
+# that turn the direction of the text, each as "?". A message can carry a
+# value from an option, a downloaded file or another program's output.
+printable_text() {
+    local LC_ALL=C
+    local v="$1"
+    v="${v//[$'\x01'-$'\x09'$'\x0b'-$'\x1f'$'\x7f']/?}"
+    v="${v//$'\xc2'[$'\x80'-$'\x9f']/?}"
+    v="${v//$'\xe2\x80'[$'\xaa'-$'\xae']/?}"
+    v="${v//$'\xe2\x81'[$'\xa6'-$'\xa9']/?}"
+    printf '%s' "$v"
+}
+# The label is ours (%b, a colour); the text is printed as it is (%s), so a
+# backslash in it is a backslash.
+_print_message() { printf '%b %s\n' "$1" "$(printable_text "$2")"; }
+print_error() { _print_message "${RED}ERROR:${NC}" "$1" >&2; }
+# A value the user typed or a downloaded file held, made safe to show in a
+# message: cut to 40 characters ($2: another length), anything unprintable as
+# "?". Print the result with %s, never through echo -e, so escape sequences
+# are not interpreted.
 # Filtered under LC_ALL=C, so every non-ASCII byte is "?" too, whatever the
 # box's locale (a UTF-8 locale would let through e.g. U+202E).
 shown_arg() {
     local LC_ALL=C
-    local v="${1:0:40}"
+    local v="${1:0:${2:-40}}"
     printf '%s' "${v//[^[:print:]]/?}"
 }
-print_success() { echo -e "${GREEN}SUCCESS:${NC} $1"; }
-print_info() { echo -e "${YELLOW}INFO:${NC} $1"; }
-print_progress() { echo -e "${CYAN}PROGRESS:${NC} $1"; }
+print_success() { _print_message "${GREEN}SUCCESS:${NC}" "$1"; }
+print_info() { _print_message "${YELLOW}INFO:${NC}" "$1"; }
+print_progress() { _print_message "${CYAN}PROGRESS:${NC}" "$1"; }
 
 time_section_end() {
     local label="$1"
@@ -288,6 +313,7 @@ REPORT_FAILED_OPTIONAL=""
 # AB-2447: steps a cPanel conversion leaves to the cutover (report_step_cutover):
 # neither failed nor warnings, sent as cutover_steps.
 REPORT_CUTOVER_STEPS=""
+REPORT_RUNNING_STEPS=""
 REPORT_SIGNAL=""
 REPORT_SUPPRESS=0
 REPORT_TRIAL=""
@@ -1146,13 +1172,14 @@ _report_ready() {
     local unit
     if ! _report_in_list mail "$LEFT_OUT_COMPONENTS"; then
         for unit in postfix dovecot; do
-            _report_in_list "$unit" "$REPORT_CUTOVER_STEPS" || units+=("$unit")
+            _report_in_list "$unit" "$REPORT_CUTOVER_STEPS $REPORT_RUNNING_STEPS" || units+=("$unit")
         done
     fi
     read -r -a db_units <<<"$DATABASE_UNITS"
     states=$(_report_bounded systemctl is-active "${units[@]}" "${db_units[@]}" </dev/null 2>/dev/null)
     [[ "$(printf '%s\n' "$states" | head -n "${#units[@]}" | grep -cx active)" -eq "${#units[@]}" ]] || return 1
-    printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
+    _report_in_list mariadb "$REPORT_RUNNING_STEPS" \
+        || printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
     code=$(curl -k -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "$REPORT_PANEL_URL" </dev/null 2>/dev/null) || true
     [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]
 }
@@ -1203,6 +1230,16 @@ report_step_cutover() {
         [[ "$REPORT_STEP" == "$1" ]] && REPORT_STEP=""
         [[ -n "$1" ]] || return 0
         _report_in_list "$1" "$REPORT_CUTOVER_STEPS" || REPORT_CUTOVER_STEPS+="${REPORT_CUTOVER_STEPS:+ }$1"
+    } 2>/dev/null || true
+}
+# A step whose job still runs on the server is reported neither as failed nor
+# as done (the report has no field for it); the readiness check does not wait
+# for its service.
+report_step_running() {
+    {
+        [[ "$REPORT_STEP" == "$1" ]] && REPORT_STEP=""
+        [[ -n "$1" ]] || return 0
+        _report_in_list "$1" "$REPORT_RUNNING_STEPS" || REPORT_RUNNING_STEPS+="${REPORT_RUNNING_STEPS:+ }$1"
     } 2>/dev/null || true
 }
 report_write_panel_settings() { _report_write_panel_settings 2>/dev/null || true; }
@@ -1781,7 +1818,7 @@ ssh_key_load() {
     fi
     if [[ "$SSH_KEY_ARG" == https://* ]]; then
         if ! raw=$(curl -fsSL --proto =https --proto-redir =https --max-time 30 "$SSH_KEY_ARG"); then
-            print_error "Could not download the SSH key from ${SSH_KEY_ARG}"
+            print_error "Could not download the SSH key from $(shown_arg "$SSH_KEY_ARG" 200)"
             return 1
         fi
     elif [[ "$SSH_KEY_ARG" == *://* ]]; then
@@ -1799,7 +1836,7 @@ ssh_key_load() {
         printf '%s\n' "$line" >"$tmp"
         if [[ ! "$line" =~ $key_re ]] || ! fp=$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null | awk '{print $2}') || [[ -z "$fp" ]]; then
             rm -f "$tmp"
-            print_error "--ssh-key: not an SSH public key: ${line:0:60} (put the whole key in quotes: --ssh-key=\"ssh-ed25519 AAAA... comment\")"
+            print_error "--ssh-key: not an SSH public key: $(shown_arg "$line" 60) (put the whole key in quotes: --ssh-key=\"ssh-ed25519 AAAA... comment\")"
             return 1
         fi
         keys+="${line}"$'\n'
@@ -2356,6 +2393,8 @@ run_or_warn() {
     if [ "$rc" -eq 0 ]; then
         print_success "$desc completed"; report_step_result "$step" ok
         LAST_STEP_RESULT=ok
+    elif [ "$rc" -eq "$STILL_RUNNING_EXIT" ]; then
+        record_still_running "$desc" "$step" "$out"
     elif [[ -n "$repository" ]] && step_waits_for_repository "$repository" "$out"; then
         echo -e "${YELLOW}NOTE:${NC} $desc deferred: the $(repository_name "$repository") cannot be reached right now. The panel installs it on its own as soon as the repository answers (continuing)"
         report_step_deferred "$step"
@@ -2473,6 +2512,19 @@ record_failure() {
     FAILED_STEPS+=("${desc}: ${reason}")
 }
 
+# For a step whose bolt-cli command ended with STILL_RUNNING_EXIT: a note, a
+# line for the closing summary ($3 = file with the output, which names the
+# job and the command that checks it) and no failure in the install report.
+record_still_running() {
+    local desc="$1" step="$2" out="$3" job check
+    job=$(sed -nE 's/.*Job ID: ([A-Za-z0-9._-]+).*/\1/p' "$out" 2>/dev/null | tail -n 1)
+    check=$(grep -oE 'bolt-cli [a-z-]+ --action=status( --[a-z-]+=[A-Za-z0-9._-]+)*' "$out" 2>/dev/null | tail -n 1)
+    _print_message "${YELLOW}NOTE:${NC}" "$desc is still running on the server and has not failed (continuing)"
+    RUNNING_STEPS+=("${desc}: job ${job:-without an ID}, check it with: ${check:-journalctl -u bolt-agent}")
+    report_step_running "$step"
+    LAST_STEP_RESULT=running
+}
+
 # True when a failed step ("<step>: <reason>") is the install of a critical
 # component. The name must match exactly: "PHP 8.4 profile" or "Postfix
 # profiles" are follow-up steps, not the component. The MariaDB install is
@@ -2545,6 +2597,14 @@ print_failure_summary() {
         echo "The panel tries again every few minutes and finishes it as soon as the repository answers; its dashboard shows the progress and offers Try now."
         echo -e ""
     fi
+    if ((${#RUNNING_STEPS[@]} > 0)); then
+        echo -e "${BOLD}${YELLOW}--- Still running on the server (${#RUNNING_STEPS[@]}) ---${NC}"
+        for step in "${RUNNING_STEPS[@]}"; do
+            printf '%b  %s\n' "${YELLOW}RUNNING${NC}" "$step"
+        done
+        echo "These have not failed: the server works on them after the installer has ended. Do not reboot it or run the installer again before they are done."
+        echo -e ""
+    fi
     if ((${#CONVERSION_STEPS[@]} > 0)); then
         echo -e "${BOLD}${CYAN}--- Left to the conversion: cPanel still owns them (${#CONVERSION_STEPS[@]}) ---${NC}"
         for step in "${CONVERSION_STEPS[@]}"; do
@@ -2554,6 +2614,8 @@ print_failure_summary() {
         echo -e ""
     fi
     [[ -n "$STOPPED_STEP" ]] || [ "${#FAILED_STEPS[@]}" -gt 0 ] || return 0
+    # The reasons are output of other programs.
+    STOPPED_STEP=$(printable_text "$STOPPED_STEP")
     count=${#FAILED_STEPS[@]}
     [[ -z "$STOPPED_STEP" ]] || count=$((count + 1))
     # printf %s, not echo -e: a reason is the step's own output and may carry a
@@ -2561,6 +2623,7 @@ print_failure_summary() {
     echo -e "${BOLD}${YELLOW}--- Failed steps (${count}) ---${NC}"
     [[ -z "$STOPPED_STEP" ]] || printf '%b  %s\n' "${RED}STOPPED${NC}" "$STOPPED_STEP"
     for step in "${FAILED_STEPS[@]}"; do
+        step=$(printable_text "$step")
         if is_critical_step "$step"; then
             CRITICAL_FAILED=1
             printf '%b %s\n' "${RED}CRITICAL${NC}" "$step"
@@ -3160,6 +3223,11 @@ stage_configuration() {
     if [[ "$php84_result" == deferred ]]; then
         print_info "PHP 8.4 profile: deferred, applied when PHP 8.4 installs"
         echo -e ""
+    elif [[ "$php84_result" == running ]]; then
+        # The post-install setup queued below finds PHP 8.4 on the server or
+        # not, and sets it up with its profile.
+        print_info "PHP 8.4 profile: skipped for now, PHP 8.4 is still installing"
+        echo -e ""
     elif [[ "$php84_result" == failed ]]; then
         # The profile marks the version installed in the panel; without PHP
         # 8.4 on the server that would be untrue.
@@ -3257,6 +3325,10 @@ stage_configuration() {
         echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}"
         echo -e "${BOLD}${GREEN}|      Installation Completed: deferred parts follow       |${NC}"
         echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}\n"
+    elif [ "${#RUNNING_STEPS[@]}" -gt 0 ]; then
+        echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}"
+        echo -e "${BOLD}${GREEN}|   Installation Completed: some parts are still running   |${NC}"
+        echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}\n"
     elif [ "${#CONVERSION_STEPS[@]}" -gt 0 ]; then
         echo -e "${BOLD}${GREEN}+----------------------------------------------------------+${NC}"
         echo -e "${BOLD}${GREEN}|  Installation Completed: mail and DNS follow at cutover  |${NC}"
@@ -3304,9 +3376,10 @@ stage_configuration_mariadb() {
         # without a database. Fall back to the panel's default series, loudly,
         # rather than install nothing.
         print_info "MariaDB ${MARIADB_SERIES}"
-        local MARIADB_OUT
+        local MARIADB_OUT mariadb_rc=0 mariadb_out_file
         report_step_start mariadb
-        if MARIADB_OUT=$(bolt-cli manage-mariadb --action=install --series="${MARIADB_SERIES}" 2>&1); then
+        MARIADB_OUT=$(bolt-cli manage-mariadb --action=install --series="${MARIADB_SERIES}" 2>&1) || mariadb_rc=$?
+        if [ "$mariadb_rc" -eq 0 ]; then
             echo "$MARIADB_OUT"
             report_step_result mariadb ok
             print_success "MariaDB ${MARIADB_SERIES} completed"
@@ -3314,11 +3387,16 @@ stage_configuration_mariadb() {
             echo "$MARIADB_OUT"
             echo -e "${YELLOW}WARNING:${NC} the installed panel does not support --mariadb-version yet; installing its default MariaDB series instead"
             run_or_warn "bolt-cli manage-mariadb --action=install" "MariaDB (default series)" mariadb
+        elif [ "$mariadb_rc" -eq "$STILL_RUNNING_EXIT" ]; then
+            echo "$MARIADB_OUT"
+            mariadb_out_file=$(mktemp)
+            printf '%s\n' "$MARIADB_OUT" > "$mariadb_out_file"
+            record_still_running "MariaDB ${MARIADB_SERIES}" mariadb "$mariadb_out_file"
+            rm -f "$mariadb_out_file"
         else
             echo "$MARIADB_OUT"
             echo -e "${YELLOW}WARNING:${NC} MariaDB ${MARIADB_SERIES} failed (continuing)"
             report_step_result mariadb failed
-            local mariadb_out_file
             mariadb_out_file=$(mktemp)
             printf '%s\n' "$MARIADB_OUT" > "$mariadb_out_file"
             record_failure "MariaDB ${MARIADB_SERIES}" "$mariadb_out_file"
@@ -3351,7 +3429,7 @@ readonly PINNED_VERSION_RE='^[0-9A-Za-z._+~^]+-[0-9A-Za-z._+~^]+$'
 pinned_versions_valid() {
     local entry name version seen=" "
     if [[ "${AGENT_VERSION_GIVEN:-0}" == 1 && ! "$AGENT_VERSION" =~ $PINNED_VERSION_RE ]]; then
-        print_error "Invalid --agent-version=${AGENT_VERSION} (expected <version>-<release>, e.g. 1.30.4-1.el9)"
+        print_error "Invalid --agent-version=$(shown_arg "$AGENT_VERSION") (expected <version>-<release>, e.g. 1.30.4-1.el9)"
         return 1
     fi
     while IFS= read -r entry; do
@@ -3359,7 +3437,7 @@ pinned_versions_valid() {
         name="${entry%%=*}"
         version="${entry#*=}"
         if [[ "$entry" != *=* || ! "$name" =~ ^bolt-[a-z0-9-]+$ || ! "$version" =~ $PINNED_VERSION_RE ]]; then
-            print_error "Invalid --package=${entry} (expected bolt-<name>=<version>-<release>, e.g. bolt-php=8.4.14-1.el9)"
+            print_error "Invalid --package=$(shown_arg "$entry" 80) (expected bolt-<name>=<version>-<release>, e.g. bolt-php=8.4.14-1.el9)"
             return 1
         fi
         case "$name" in
@@ -4272,9 +4350,7 @@ main() {
     fi
 
     if ((WITHOUT_GIVEN)) && ! set_left_out_components "$WITHOUT_ARG"; then
-        local shown="${WITHOUT_ARG:0:40}"
-        shown="${shown//[^[:print:]]/?}"
-        printf '%bERROR:%b Invalid --without=%s (give --without=<list>, comma-separated, of: %s)\n' "$RED" "$NC" "$shown" "${OPTIONAL_COMPONENTS// /, }" >&2
+        printf '%bERROR:%b Invalid --without=%s (give --without=<list>, comma-separated, of: %s)\n' "$RED" "$NC" "$(shown_arg "$WITHOUT_ARG")" "${OPTIONAL_COMPONENTS// /, }" >&2
         print_usage
         report_fail parse_arguments invalid_argument
         exit 1
@@ -4304,6 +4380,16 @@ main() {
     if ((ADMIN_USERNAME_GIVEN)) && [[ "$ADMIN_USERNAME" != "random" && ! "$ADMIN_USERNAME" =~ ^[a-z][a-z0-9._-]{2,31}$ ]]; then
         printf '%bERROR:%b Invalid --admin-username=%s (3-32 characters: lowercase letters, numbers, dots, dashes or underscores, starting with a letter; or random)\n' \
             "$RED" "$NC" "$(shown_arg "$ADMIN_USERNAME")" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+
+    # A version nobody can type is never one of ours; dnf would repeat it in
+    # its own messages as it is.
+    if [[ "$PANEL_VERSION" == *[!'!'-'~']* ]]; then
+        printf '%bERROR:%b Invalid --version=%s (expected <version>-<release>, e.g. 1.9.10-v5)\n' \
+            "$RED" "$NC" "$(shown_arg "$PANEL_VERSION")" >&2
         print_usage
         report_fail parse_arguments invalid_argument
         exit 1
