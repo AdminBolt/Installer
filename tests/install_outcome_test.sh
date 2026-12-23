@@ -39,10 +39,14 @@ mkdir -p "$T/bin"
 cat >"$T/bin/bolt-cli" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_DIR/bolt-cli.log"
+# TEST_EXIT3: the command that ends with exit status 3 (installed, but not all of it).
+if [[ -n "${TEST_EXIT3:-}" && "$*" == "$TEST_EXIT3" ]]; then
+    printf '%s\n' "It is installed, but not all of its error pages" "These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages." >&2
+    exit 3
+fi
 while IFS=$'\t' read -r pattern message; do
     [[ -n "$pattern" && "$*" == *"$pattern"* ]] || continue
     printf '%s\n' "$message" >&2
-    [[ "$message" != EXIT3* ]] || exit 3
     exit 1
 done <"$FAKE_DIR/fail"
 [[ "$1" == admin-sso-generate ]] && echo "https://203.0.113.5:8443/sso/token"
@@ -73,6 +77,7 @@ chmod +x "$T/bin/"*
 # URL patterns that do not answer. Leaves out, err, bolt-cli.log and vars in
 # the run directory, whose path it prints.
 run_stage3() {
+    export TEST_EXIT3="${TEST_EXIT3:-}"
     local dir; dir=$(mktemp -d "$T/run.XXXX")
     printf '%b' "${1:-}" >"$dir/fail"
     printf '%b' "${2:-}" >"$dir/curl-down"
@@ -134,7 +139,7 @@ has "lists it as a warning" "WARNING  Redis: redis: failed to start" "$out"
 has "exit status stays 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
 
 echo "# MyApache installed without one of its error pages (exit status 3)"
-d=$(run_stage3 'manage-my-apache --action=install\tEXIT3 These error pages were not written: 404 (EPERM: operation not permitted). Correct the cause, then save each page again under Error Pages.\n')
+d=$(TEST_EXIT3='manage-my-apache --action=install' run_stage3)
 out=$(strip <"$d/out")
 has "said at the step" "WARNING: MyApache installed, but not all of it (continuing)" "$out"
 has "listed in the summary" "--- Installed, but not all of it (1) ---" "$out"
@@ -148,7 +153,7 @@ has "completes with warnings" "Installation Completed With Warnings" "$out"
 has "its profile is applied" "manage-my-apache-default-profile --action=install" "$(cat "$d/bolt-cli.log")"
 
 echo "# the same exit status of another step is a failure"
-d=$(run_stage3 'manage-redis --action=install\tEXIT3 Error: no package\n')
+d=$(TEST_EXIT3='manage-redis --action=install' run_stage3)
 has "failed" "WARNING  Redis: " "$(strip <"$d/out")"
 has "counted" "FAILED=1" "$(cat "$d/vars")"
 

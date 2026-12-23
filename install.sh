@@ -147,14 +147,14 @@ readonly CPANEL_OWNED_STEPS=(
 readonly CPANEL_SKIPPED_STEPS=(powerdns postfix postfix_profiles dovecot dovecot_profiles system_email)
 # Steps left to the conversion, "<step>: <why>", listed in the closing summary.
 CONVERSION_STEPS=()
+# Outcome of the last run_or_warn: ok, failed, deferred or conversion.
+LAST_STEP_RESULT=""
 # Components that are installed and running, but with a part of them not done:
 # "<step>: <what bolt-cli said last>". Only manage-my-apache says so, with this
 # exit code (AbstractManageServiceCommand::INSTALLED_PARTLY in the panel; an
 # older panel never does), when an error page was not written.
 PARTLY_STEPS=()
 readonly INSTALLED_PARTLY_EXIT=3
-# Outcome of the last run_or_warn: ok, failed, deferred or conversion.
-LAST_STEP_RESULT=""
 # External repositories that did not answer the Stage 1 probe, by name.
 UNREACHABLE_REPOSITORIES=()
 readonly WEB_INSTALL_ROOT="/usr/local/bolt/web"
@@ -2496,15 +2496,6 @@ record_failure() {
     FAILED_STEPS+=("${desc}: ${reason}")
 }
 
-# For a step that ended with INSTALLED_PARTLY_EXIT: a warning and a line for
-# the closing summary. bolt-cli says last what is missing and what to do.
-record_installed_partly() {
-    local desc="$1" out="$2" missing
-    missing=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-600)
-    echo -e "${YELLOW}WARNING:${NC} $desc installed, but not all of it (continuing)"
-    PARTLY_STEPS+=("${desc}: ${missing:-run bolt-cli manage-my-apache --action=status}")
-}
-
 # True when a failed step ("<step>: <reason>") is the install of a critical
 # component. The name must match exactly: "PHP 8.4 profile" or "Postfix
 # profiles" are follow-up steps, not the component. The MariaDB install is
@@ -2516,6 +2507,15 @@ is_critical_step() {
     done
     [[ "$step" =~ ^MariaDB\ ([0-9][0-9.]*|\(default\ series\))$ ]] && return 0
     return 1
+}
+
+# For a step that ended with INSTALLED_PARTLY_EXIT: a warning and a line for
+# the closing summary. bolt-cli says last what is missing and what to do.
+record_installed_partly() {
+    local desc="$1" out="$2" missing
+    missing=$(sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | LC_ALL=C tr -d '[:cntrl:]' | cut -c1-600)
+    echo -e "${YELLOW}WARNING:${NC} $desc installed, but not all of it (continuing)"
+    PARTLY_STEPS+=("${desc}: ${missing:-run bolt-cli manage-my-apache --action=status}")
 }
 
 # Whether this install is bolt-migrate's in-place conversion of a live cPanel
