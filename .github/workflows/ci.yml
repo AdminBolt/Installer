@@ -27,7 +27,8 @@ jobs:
       - name: Syntax (bash -n)
         run: bash -n install.sh
       - name: Test tools
-        run: dnf install -y jq procps-ng
+        # cmp for the printed values; the almalinux:9 image lacks it.
+        run: dnf install -y jq procps-ng diffutils
       - name: Skip flags, CloudLinux and pinned versions (AB-2331)
         run: bash tests/skip_and_pin_test.sh
       - name: Contract with bolt-migrate
@@ -44,6 +45,8 @@ jobs:
         run: bash tests/agent_post_rerun_test.sh
       - name: Invalid argument values (AB-2282)
         run: bash tests/invalid_arg_test.sh
+      - name: Values shown without control characters
+        run: bash tests/printed_values_test.sh
       - name: --source channel to repository (AB-2614)
         run: bash tests/source_repo_test.sh
       - name: End of the install, SELinux store, deferred PHP (AB-1379, AB-472)
