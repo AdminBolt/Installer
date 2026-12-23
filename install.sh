@@ -859,6 +859,9 @@ report_on_exit() {
     mysql_engine_leave_first_start 2>&1
     mysql_engine_drop_unused_marker 2>&1
     if ((INSTALL_MARKER_CREATED)); then rm -f "$REPORT_MARKER"; fi
+    # Does nothing after a success (selinux_forget). Not asked of rc: a run
+    # ended by a signal comes here with the status of its last command, 0 too.
+    selinux_put_back
     # A failed install with --force-existing-server: the backup path again,
     # since the install never reaches the summary that names it.
     if ((rc != 0)) && [[ -n "$PREINSTALL_BACKUP_DIR" ]]; then
@@ -1212,8 +1215,22 @@ report_step_cutover() {
 report_write_panel_settings() { _report_write_panel_settings 2>/dev/null || true; }
 report_readiness_check() { _report_timed _report_readiness_check 2>/dev/null || true; }
 
-# Check if port 8443 is free, or already used by an existing bolt-nginx.
-# If used by some other service, abort installation early.
+# Succeeds when every process in these ss lines runs in the bolt-nginx service.
+# The name alone does not tell: any other nginx is called nginx as well. A line
+# without a process (ss could not name it) is not known to be bolt-nginx.
+listeners_are_bolt_nginx() {
+    local line pid pids
+    while IFS= read -r line; do
+        pids=$(grep -o 'pid=[0-9]*' <<<"$line") || return 1
+        for pid in $pids; do
+            grep -qE '/bolt-nginx\.service(/|$)' "${PROC_DIR:-/proc}/${pid#pid=}/cgroup" 2>/dev/null || return 1
+        done
+    done <<<"$1"
+}
+
+# Port 8443 is the panel's. Free, or held by the bolt-nginx of an earlier
+# install: go on. Held by anything else, or not readable: stop here, before
+# anything is changed.
 check_port_8443() {
     report_step_start check_port_8443
     # ss is part of iproute2 on AlmaLinux 9
@@ -1223,21 +1240,28 @@ check_port_8443() {
         exit 1
     fi
 
-    local line
-    line=$(ss -tulpn 2>/dev/null | awk '$5 ~ /:8443$/ {print}')
+    local sockets line rc=0
+    sockets=$(ss -tulpn 2>/dev/null) || rc=$?
+    # ss prints its header even when nothing listens: without it there is no
+    # reading, which is not the same as a free port.
+    if ((rc != 0)) || [[ "$sockets" != Netid* ]]; then
+        print_error "The listening ports could not be read (ss -tulpn, exit status ${rc}), so it is not known whether port 8443 is free. Run that command, clear its error, then run this installer again. Nothing was installed."
+        report_fail check_port_8443 unclassified
+        exit 1
+    fi
+    line=$(awk '$5 ~ /:8443$/ {print}' <<<"$sockets")
     if [ -z "$line" ]; then
-        # Port not in use
         return 0
     fi
 
-    if echo "$line" | grep -q "nginx"; then
+    if listeners_are_bolt_nginx "$line"; then
         print_info "Port 8443 is already used by an existing bolt-nginx; proceeding with reinstall"
         return 0
     fi
 
-    print_error "Port 8443 is already in use by another service. Please free it before running this installer."
+    print_error "Port 8443 is already in use by another service, not by AdminBolt's bolt-nginx. The panel needs this port: stop that service or move it to another port, then run this installer again. Nothing was installed."
     echo "Current listener:"
-    echo "$line"
+    printf '%s\n' "$line"
     report_fail check_port_8443 port_in_use
     exit 1
 }
@@ -2657,12 +2681,89 @@ trial_result_of() {
     esac
 }
 
+# The SELinux mode and setting from before the install, kept until the install
+# has succeeded: in this shell, and in a file for a run that was killed before
+# it could put them back.
+# Not under /var/lib/adminbolt, which the panel's web user owns: root trusts
+# what this file says.
+SELINUX_ORIGINAL_FILE="/var/lib/adminbolt-installer/selinux-before-install"
+SELINUX_ORIGINAL_MODE=""
+SELINUX_ORIGINAL_LINE=""
+SELINUX_REMEMBERED=0
+
+selinux_config_line() { grep -m 1 '^SELINUX=' "$SELINUX_CONFIG" 2>/dev/null || true; }
+
+# Records both before Stage 2.1 changes them, and says what is changed.
+selinux_remember() {
+    local mode line earlier
+    mode=$(getenforce 2>/dev/null) || mode=""
+    line=$(selinux_config_line)
+    # Left by a run that was killed. It counts while the server is still as that
+    # run left it: the setting is the one it wrote, or it was cut off between
+    # the mode and the setting. Anything else is somebody's choice since then.
+    if [[ -f "$SELINUX_ORIGINAL_FILE" && ! -L "$SELINUX_ORIGINAL_FILE" ]]; then
+        earlier=$(grep -m 1 -E '^SELINUX=(enforcing|permissive|disabled)[[:space:]]*$' "$SELINUX_ORIGINAL_FILE" 2>/dev/null) || earlier=""
+        if [[ "$line" == SELINUX=disabled || ( "$mode" == Permissive && "$line" == "$earlier" ) ]]; then
+            [[ -z "$earlier" ]] || line="$earlier"
+            earlier=$(grep -m 1 -x -E 'mode=(Enforcing|Permissive|Disabled)' "$SELINUX_ORIGINAL_FILE" 2>/dev/null) || earlier=""
+            [[ -z "$earlier" ]] || mode="${earlier#mode=}"
+        fi
+    fi
+    SELINUX_ORIGINAL_MODE="$mode"
+    SELINUX_ORIGINAL_LINE="$line"
+    SELINUX_REMEMBERED=1
+    if [[ "$mode" != Enforcing ]] && [[ -z "$line" || "$line" == SELINUX=disabled ]]; then return 0; fi
+    if ! { (umask 077 && mkdir -p "$(dirname "$SELINUX_ORIGINAL_FILE")") && printf 'mode=%s\n%s\n' "$mode" "$line" >"$SELINUX_ORIGINAL_FILE.new" \
+        && mv -fT "$SELINUX_ORIGINAL_FILE.new" "$SELINUX_ORIGINAL_FILE"; } 2>/dev/null; then
+        printf '%bWARNING:%b the SELinux state could not be saved in %s; it is put back after a failed install, but not after one that is killed\n' "$YELLOW" "$NC" "$SELINUX_ORIGINAL_FILE"
+    fi
+    print_info "SELinux before the install: ${mode:-unknown}, ${line:-no SELINUX= line} in ${SELINUX_CONFIG}. It is switched off for AdminBolt and put back if the install fails."
+}
+
+# After a failed install, from the EXIT trap: what Stage 2.1 changed goes back.
+selinux_put_back() {
+    ((SELINUX_REMEMBERED)) || return 0
+    SELINUX_REMEMBERED=0
+    local failed=0 tmp
+    if [[ -n "$SELINUX_ORIGINAL_LINE" && "$(selinux_config_line)" != "$SELINUX_ORIGINAL_LINE" ]]; then
+        # Written in place: the file keeps its owner, mode and label.
+        if tmp=$(LINE="$SELINUX_ORIGINAL_LINE" awk '/^SELINUX=/ {print ENVIRON["LINE"]; next} {print}' "$SELINUX_CONFIG" 2>/dev/null) \
+            && [[ -n "$tmp" ]] && printf '%s\n' "$tmp" 2>/dev/null >"$SELINUX_CONFIG"; then
+            echo "SELinux: ${SELINUX_ORIGINAL_LINE} is back in ${SELINUX_CONFIG}." >&2
+        else
+            failed=1
+        fi
+    fi
+    if [[ "$SELINUX_ORIGINAL_MODE" == Enforcing ]]; then
+        case "$(getenforce 2>/dev/null)" in
+            Enforcing) ;;
+            # Off in the running kernel: only a boot with the setting above turns it on.
+            Disabled) echo "SELinux: it is enforcing again after the next reboot." >&2 ;;
+            *) if setenforce 1 2>/dev/null; then echo "SELinux: enforcing again, as before the install." >&2; else failed=1; fi ;;
+        esac
+    fi
+    if ((failed)); then
+        echo "WARNING: SELinux could not be put back completely. Before the install it was ${SELINUX_ORIGINAL_MODE:-unknown}, with ${SELINUX_ORIGINAL_LINE:-no SELINUX= line} in ${SELINUX_CONFIG}." >&2
+        return 0
+    fi
+    rm -f "$SELINUX_ORIGINAL_FILE"
+    rmdir "$(dirname "$SELINUX_ORIGINAL_FILE")" 2>/dev/null || true
+}
+
+# After a successful install the new state is the server's own.
+selinux_forget() {
+    SELINUX_REMEMBERED=0
+    rm -f "$SELINUX_ORIGINAL_FILE"
+    rmdir "$(dirname "$SELINUX_ORIGINAL_FILE")" 2>/dev/null || true
+}
+
 # ---------- Stage 2: Prepare → Prerequisite packages → Bolt packages ----------
 # Step 2.1: Prepare all settings (no package installs)
 stage2_prepare_settings() {
     print_info "Stage 2.1: Preparing settings"
+    selinux_remember
     run_or_warn "selinux_not_enforcing || setenforce 0" "SELinux enforce" selinux_enforce
-    run_or_warn "sed -i 's#^SELINUX=.*#SELINUX=disabled#' /etc/selinux/config" "SELinux config" selinux_config
+    run_or_warn "sed -i 's#^SELINUX=.*#SELINUX=disabled#' \"\$SELINUX_CONFIG\"" "SELinux config" selinux_config
     ssh_key_install
     print_success "Stage 2.1 completed: settings prepared"
 }
@@ -4126,6 +4227,19 @@ email_valid() {
     [[ ! "$domain" =~ [^.]{64} ]]
 }
 
+# The channel and the version this run installs, on the screen and in the
+# system log, before anything on the server is changed.
+announce_selection() {
+    local selection
+    selection="channel ${BOLT_SOURCE:-default (the repository set up by bolt-repo)}, bolt-panel ${PANEL_VERSION:-newest in that channel}"
+    [[ -z "$AGENT_VERSION" ]] || selection+=", bolt-agent ${AGENT_VERSION}"
+    printf 'Selected: %s\n' "$selection"
+    logger -t adminbolt-install -- "Selected: ${selection}" 2>/dev/null || true
+}
+
+# True for a value that holds nothing: empty, or white space only.
+blank() { [[ "$1" != *[![:space:]]* ]]; }
+
 main() {
     local AGENT_VERSION_GIVEN=0
     # AB-4554: the first argument the loop does not know, refused below once
@@ -4134,6 +4248,9 @@ main() {
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
+    local EMPTY_OPTION="" VERSION_EMPTY=0 PACKAGE_EMPTY=0 AUTOMATED_CALLER=0
+    # Passed on every run by bolt-migrate and get.adminbolt.com.
+    [[ " $*" != *" --auto-upgrade="* ]] || AUTOMATED_CALLER=1
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4142,9 +4259,13 @@ main() {
                 ;;
             --version=*)
                 PANEL_VERSION="${arg#--version=}"
+                VERSION_EMPTY=0
+                [[ -n "$PANEL_VERSION" ]] || VERSION_EMPTY=1
                 ;;
             --source=*)
                 BOLT_SOURCE="${arg#--source=}"
+                EMPTY_OPTION=""
+                [[ -n "$BOLT_SOURCE" ]] || EMPTY_OPTION="--source"
                 ;;
             --email=*)
                 ADMIN_EMAIL="${arg#--email=}"
@@ -4191,6 +4312,9 @@ main() {
                 AGENT_VERSION_GIVEN=1
                 ;;
             --package=*)
+                # Every one of them counts, so a later one does not make up
+                # for an empty one.
+                if blank "${arg#--package=}"; then PACKAGE_EMPTY=1; fi
                 PINNED_PACKAGES+="${arg#--package=}"$'\n'
                 ;;
             --channel=*)
@@ -4219,7 +4343,7 @@ main() {
                 ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
-                if [[ -z "$SSH_KEY_ARG" ]]; then
+                if blank "$SSH_KEY_ARG"; then
                     print_error "--ssh-key= needs a public key or an https:// URL"
                     print_usage
                     exit 1
@@ -4340,6 +4464,26 @@ main() {
         exit 1
     fi
 
+    # An unset variable in a script must not install another channel, version
+    # or build than the one it names. get.adminbolt.com passes an empty
+    # --version= when it cannot read the newest one; it and bolt-migrate are
+    # told apart by --auto-upgrade, and get the newest version as before.
+    if ((VERSION_EMPTY && !AUTOMATED_CALLER)); then EMPTY_OPTION="--version"; fi
+    if ((PACKAGE_EMPTY)); then EMPTY_OPTION="--package"; fi
+    if [[ -n "$EMPTY_OPTION" ]]; then
+        printf '%bERROR:%b %s= needs a value\n' "$RED" "$NC" "$EMPTY_OPTION" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+    if [[ -n "$PANEL_VERSION" && ! "$PANEL_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.+~_-]*$ ]]; then
+        printf '%bERROR:%b Invalid --version=%s (expected a bolt-panel version, for example 1.9.11-v1)\n' \
+            "$RED" "$NC" "$(shown_arg "$PANEL_VERSION")" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+
     # AB-2331 addendum: pinned versions, checked before anything is installed.
     if ! pinned_versions_valid; then
         print_usage
@@ -4381,6 +4525,7 @@ main() {
     # anything specific to the agent package. The EXIT trap set by
     # report_init removes it (only once this run has created it).
     report_step_result parse_arguments ok
+    announce_selection
     mkdir -p "$(dirname "$REPORT_MARKER")"
     touch "$REPORT_MARKER"
     INSTALL_MARKER_CREATED=1
@@ -4409,7 +4554,13 @@ main() {
 
     # AB-1379: a failed critical component makes the whole install fail, after
     # the summary and the access details have been printed.
-    [ "${CRITICAL_FAILED:-0}" -eq 1 ] && exit 1
+    if [ "${CRITICAL_FAILED:-0}" -eq 1 ]; then
+        if [[ "$SELINUX_ORIGINAL_MODE" == Enforcing || "$SELINUX_ORIGINAL_LINE" == SELINUX=enforcing ]]; then
+            print_info "SELinux goes back to enforcing now. AdminBolt does not support that: before you install the failed component by hand, run setenforce 0 and set SELINUX=disabled in ${SELINUX_CONFIG}, or run the installer again."
+        fi
+        exit 1
+    fi
+    selinux_forget
     return 0
 }
 
