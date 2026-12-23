@@ -27,7 +27,8 @@ jobs:
       - name: Syntax (bash -n)
         run: bash -n install.sh
       - name: Test tools
-        run: dnf install -y jq procps-ng
+        # cmp for the printed values; the almalinux:9 image lacks it.
+        run: dnf install -y jq procps-ng diffutils
       - name: Skip flags, CloudLinux and pinned versions (AB-2331)
         run: bash tests/skip_and_pin_test.sh
       - name: Contract with bolt-migrate
