@@ -61,6 +61,7 @@ sudo ./install.sh --mariadb-version=10.11
 | `sudo ./install.sh --no-telemetry` | Do not send the install report (same as `ADMINBOLT_NO_TELEMETRY=1`) |
 | `sudo ./install.sh --admin-username=<name\|random>` | Name the first panel administrator (default `admin`; `random` = `admin-` plus 6 random characters) |
 | `sudo ./install.sh --ssh-key="<public key>"` | Add an SSH key for root and turn SSH password login for root off once a sign-in with that key is seen (also `--ssh-key=https://...` for a URL that serves keys) |
+| `sudo ./install.sh --ssh-key-file=<file>` | The same, with the public key or the `https://` URL read from a file (for a URL that holds a token) |
 | `sudo ./install.sh --help` | Show usage information |
 
 ### Existing database server
@@ -86,6 +87,10 @@ sudo ./install.sh --source=testing --agent-version=1.30.4-pr230.1.el9 --package=
 ### SSH key and password login
 
 `--ssh-key` takes one public key (`ssh-ed25519 AAAA... comment`) or an `https://` URL that returns one key per line.
+`--ssh-key-file` reads the same from a file: public keys, one per line, or one `https://` URL and nothing else.
+Use the file for a URL that holds a token. Every user of the server can read the command line while the installer runs, and sudo writes it to its log. `--ssh-key=https://...` still works and prints a warning.
+The file and the directories above it must belong to root (or to the user who runs sudo) and nobody else may be able to write there. The path must have no links, and a file with a URL must be readable by its owner only. A file in `/root` with mode 600 is right in every case. Otherwise the installer stops before it changes anything. Messages show neither the URL nor what it returned.
+Installers before AdminBolt 1.9.11 ignore options they do not know: check that `./install.sh --help` lists `--ssh-key-file` when you use a saved copy.
 The key is checked before anything is installed and added to `/root/.ssh/authorized_keys`; keys already there stay.
 
 At the end of the install, SSH password login for root is turned off only when all of these hold (other users, such as hosting accounts, keep theirs):
