@@ -342,11 +342,11 @@ touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking
 run
 has "marker and first start settings, nothing else: the run goes on" "DECIDED skip=0" "$(out)"
 [[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings, nothing else: all of it is removed" || nok "marker and first start settings, nothing else: all of it is removed"
-# ...but not while dnf runs: another installer run may have just written them.
-# The marker explains the settings, so both stay; the next run, with no dnf,
-# removes both.
+# ...but not while dnf installs mysql-server: another installer run may have
+# just written them. The marker explains the settings, so both stay; the next
+# run, with no dnf, removes both. The fake pgrep answers as pgrep -a does.
 child decidednf "report_fail() { echo \"FAIL \$*\"; }
-pgrep() { [[ \"\$*\" == *dnf* ]]; }
+pgrep() { [[ \"\$*\" == *dnf* ]] && echo '4242 /usr/bin/python3 /usr/bin/dnf -y install mysql-server mariadb-connector-c-config'; }
 database_skip_decide
 echo \"DECIDED skip=\$SKIP_DATABASE\"
 [[ -e \"\$MYSQL_FIRST_START_CNF\" && -e \"\$MYSQL_FIRST_START_DIR\" && -e \"\$MYSQL_ROOT_OPEN_MARKER\" ]] && echo KEPT_TOGETHER
@@ -360,6 +360,26 @@ run
 has "marker and first start settings while dnf runs: the run goes on" "DECIDED skip=0" "$(out)"
 has "marker and first start settings while dnf runs: the marker and the settings stay together" "KEPT_TOGETHER" "$(out)"
 has "marker and first start settings left while dnf ran: the next run without dnf removes all of it" "REMOVED_TOGETHER" "$(out)"
+# A dnf that does not install mysql-server (the makecache timer, another
+# package) keeps nothing: this run installs MariaDB, and the run after it must
+# find no marker, or it would refuse that MariaDB as the open MySQL server.
+for other_dnf in "makecache --timer" "-y install tar"; do
+    child decideotherdnf "report_fail() { echo \"FAIL \$*\"; }
+pgrep() { [[ \"\$*\" == *dnf* ]] && echo '4242 /usr/bin/python3 /usr/bin/dnf $other_dnf'; }
+database_skip_decide
+echo \"DECIDED skip=\$SKIP_DATABASE\"
+[[ ! -e \"\$MYSQL_FIRST_START_CNF\" && ! -e \"\$MYSQL_FIRST_START_DIR\" && ! -e \"\$MYSQL_ROOT_OPEN_MARKER\" ]] && echo REMOVED_TOGETHER
+echo MariaDB-server >\"\$FAKE_DIR/rpm\"
+DATABASE_SKIP_DECIDED=0
+database_skip_decide
+echo \"RERUN skip=\$SKIP_DATABASE\""
+    touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"; mkdir -p "$D/first-start"
+    run
+    has "marker left, dnf $other_dnf runs: the run goes on" "DECIDED skip=0" "$(out)"
+    has "marker left, dnf $other_dnf runs: the marker and the settings are removed" "REMOVED_TOGETHER" "$(out)"
+    has "marker left, dnf $other_dnf ran, MariaDB installed: the next run keeps it" "RERUN skip=1" "$(out)"
+    hasnt "marker left, dnf $other_dnf ran, MariaDB installed: the next run is not refused" "FAIL" "$(out)"
+done
 
 # A kill no trap sees, while mysqld waits to answer: the marker stays, and
 # mysqld was only started, never enabled.
