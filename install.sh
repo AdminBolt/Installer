@@ -3866,6 +3866,12 @@ mysql_engine_datadir_used() {
     return 1
 }
 
+# Whether a dnf on this server is installing mysql-server now, as
+# install_mysql_engine does (its command line names the package).
+mysql_engine_package_install_runs() {
+    grep -q ' install .*mysql-server' <<<"$(pgrep -a -x dnf 2>/dev/null)"
+}
+
 mysql_engine_remove_advice() {
     echo "The installer refuses this server until it is removed: dnf -y remove mysql-server, move /var/lib/mysql away (this install put no data in it), and rm -f ${MYSQL_FIRST_START_CNF}."
 }
@@ -3937,9 +3943,12 @@ database_skip_decide() {
         # Nothing of it is left but the marker and, after a kill during the
         # package install, the first start's settings: no server reads them
         # any more. The marker explains the settings, so both go together.
-        # Not while a package install runs: another installer run may have
+        # Not while dnf installs mysql-server: another installer run may have
         # just written them for its own first start. The next run clears both.
-        if ! pgrep -x dnf >/dev/null 2>&1; then
+        # Any other dnf (the makecache timer) does not count: this run goes on
+        # to install MariaDB, which would read the settings, and the next run
+        # would take MariaDB for the server the marker stands for.
+        if ! mysql_engine_package_install_runs; then
             rm -f "$MYSQL_ROOT_OPEN_MARKER"
             rm -f "$MYSQL_FIRST_START_CNF"
             rm -rf "$MYSQL_FIRST_START_DIR"
