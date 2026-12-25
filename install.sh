@@ -2366,7 +2366,7 @@ run_or_warn() {
     # still streams live while a copy is kept for the summary (AB-1379).
     eval "$cmd" > >(tee "$out") 2>&1 || rc=$?
     wait $! 2>/dev/null || true
-    if [ "$rc" -eq 0 ]; then
+    if [ "$rc" -eq 0 ] || step_already_installed "$step" "$out"; then
         print_success "$desc completed"; report_step_result "$step" ok
         LAST_STEP_RESULT=ok
     elif [[ -n "$repository" ]] && step_waits_for_repository "$repository" "$out"; then
@@ -2474,6 +2474,25 @@ probe_external_repositories() {
         esac
     done
     return 0
+}
+
+# AB-6325: whether a step that ended with an error only found its work done by
+# an earlier run. Since AB-3746 bolt-cli manage-php refuses to install a PHP
+# version whose packages are there (exit 1, "PHP 8.4 is already installed."),
+# so every rerun of the installer failed on PHP 8.4. Only that sentence, on a
+# line of its own, counts. The packages alone do not prove a working PHP: the
+# earlier run may have stopped before the agent's job enabled and started
+# PHP-FPM, so that is done here. When it fails the step stays failed, with
+# the service named in the step's output ($2) as the reason.
+step_already_installed() {
+    local step="$1" out="$2" fpm_out rc=0
+    [[ "$step" == php84 ]] || return 1
+    sed 's/\x1b\[[0-9;]*m//g' "$out" 2>/dev/null | grep -xE '[[:space:]]*PHP 8\.4 is already installed\.[[:space:]]*' >/dev/null || return 1
+    fpm_out=$(systemctl enable --now php84-php-fpm 2>&1) || rc=$?
+    [[ -z "$fpm_out" ]] || printf '%s\n' "$fpm_out" | tee -a "$out"
+    ((rc == 0)) && return 0
+    echo "PHP 8.4 is installed, but its service php84-php-fpm failed to start (systemctl status php84-php-fpm)" | tee -a "$out"
+    return 1
 }
 
 # Remember a failed step with the line of its output that says why: the last
