@@ -3096,6 +3096,26 @@ stage_install_base_packages() {
     print_progress "66% — base packages"
 }
 
+# The panel commands of the install run as root, and a panel from before 1.9.11
+# leaves the folders they make in its file cache to root. The panel itself
+# runs as boltweb, which could then not clear its cached settings: a copy of
+# the server never took its new agent token (AB-3315). By name from inside
+# web/, as the package's own file work does it: a link on the way is not
+# followed and a link below is changed itself. Never fatal.
+panel_cache_to_web_user() {
+    local web
+    web=$(cd -P "${PANEL_WEB_ROOT:-$WEB_INSTALL_ROOT}" 2>/dev/null && pwd -P) || return 0
+    (
+        cd -P "$web/storage/framework/cache" 2>/dev/null && [[ "$(pwd -P)" == "$web/storage/framework/cache" ]] || exit 0
+        [[ -d data && ! -L data ]] || exit 0
+        # The scheduler already runs and removes entries meanwhile, which chown
+        # counts as an error: what is left as root's decides.
+        chown -hR boltweb:boltweb -- data 2>/dev/null
+        [[ -z "$(find data -type d -user 0 -print -quit 2>/dev/null)" ]]
+    ) || echo -e "${YELLOW}WARNING:${NC} the panel's cache folder could not be given to boltweb; run: chown -hR boltweb:boltweb ${web}/storage/framework/cache/data"
+    return 0
+}
+
 # ---------- Stage 3: Execute bolt-cli / Install services ----------
 # The panel's MySQL settings outlive a removed database server. reapply keeps
 # them, the data folder included, and applies the Default profile only when
@@ -3279,6 +3299,8 @@ stage_configuration() {
             ADMIN_LOGIN_NAME="the one the panel shows when the sign-in link is generated"
         fi
     fi
+    # The last panel command of the install is behind us.
+    panel_cache_to_web_user
     [ -n "${SSH_PASSWORD_NOTE}" ] && echo -e "\n${SSH_PASSWORD_NOTE}"
     echo -e ""
     print_failure_summary

@@ -66,6 +66,11 @@ printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
 printf "#!/usr/bin/env bash\nexit 0\n" >"$T/bin/bolt-php"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin/mysqladmin"
 cp "$T/bin/mysqladmin" "$T/bin/mariadb-admin"
+# chown: records what it was asked for and where (the test is not root).
+cat >"$T/bin/chown" <<'EOF'
+#!/usr/bin/env bash
+echo "chown $* in $(pwd -P)" >>"$FAKE_DIR/bolt-cli.log"
+EOF
 chmod +x "$T/bin/"*
 
 # Runs stage_configuration; $1 = lines "<bolt-cli pattern>\t<error>", $2 =
@@ -94,6 +99,13 @@ run_stage3() {
         ADMIN_EMAIL="${TEST_EMAIL:-}"
         ROOT_MY_CNF="$dir/my.cnf" AGENT_CONF="$dir/agent.conf"
         CPANEL_BINARY="$dir/cpanel"
+        PANEL_WEB_ROOT="$dir/web"
+        mkdir -p "$dir/web/storage/framework"
+        if [[ "${TEST_CACHE_LINK:-0}" == 1 ]]; then
+            mkdir -p "$dir/elsewhere/data" && ln -s "$dir/elsewhere" "$dir/web/storage/framework/cache"
+        else
+            mkdir -p "$dir/web/storage/framework/cache/data"
+        fi
         SKIP_APACHE="${TEST_SKIP_APACHE:-0}" CPANEL_CONVERSION="${TEST_CPANEL_CONVERSION:-0}"
         stage_configuration >"$dir/out" 2>&1
         {
@@ -115,6 +127,14 @@ out=$(strip <"$d/out")
 has "says completed successfully" "Installation Completed Successfully" "$out"
 hasnt "lists no failed steps" "Failed steps" "$out"
 has "no critical failure" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+
+echo "# AB-3315: the panel's cache folder belongs to the web user when the install ends"
+cache="$(cd -P "$d" && pwd -P)/web/storage/framework/cache"
+eq "handed over after the last panel command" "chown -hR boltweb:boltweb -- data in $cache" "$(tail -n 1 "$d/bolt-cli.log")"
+has "the sign-in link was made before it" "admin-sso-generate" "$(tail -n 2 "$d/bolt-cli.log")"
+d=$(TEST_CACHE_LINK=1 run_stage3)
+hasnt "a link in the place of the folder is not followed" "chown" "$(cat "$d/bolt-cli.log")"
+has "and the install completes" "Installation Completed Successfully" "$(strip <"$d/out")"
 
 echo "# a critical component fails"
 d=$(run_stage3 'manage-postfix --action=install\tError: Unable to find a match: postfix\n')
