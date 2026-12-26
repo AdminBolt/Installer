@@ -1,0 +1,9 @@
+# Places in this repository that create a random value or a key (AB-3315).
+# The identity guard (tests/identity_guard_test.sh) fails for every such place
+# that is not listed here with a reason, and for every line here that no longer
+# matches anything. One line per file and pattern: <path>:<pattern> - <reason>
+# The patterns are the names in the guard's PATTERNS list.
+install.sh:dev-urandom - server_secret(), the installer's one source of per-server secrets and identifiers; the guard also checks it is the only line reading /dev/urandom
+install.sh:kernel-uuid - the install ID (list entry bolt.install_id) taken from the kernel's random UUID, with server_secret as the fallback
+install.sh:ssh-keygen - only reads the fingerprint of the SSH key given with --ssh-key; it creates no key
+.github/workflows/ci.yml:ssh-keygen - host keys of a throwaway CI container for the SSH key test, never on a server

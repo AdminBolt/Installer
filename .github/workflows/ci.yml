@@ -28,6 +28,8 @@ jobs:
         run: bash -n install.sh
       - name: Test tools
         run: dnf install -y jq procps-ng
+      - name: Identity guard, per-server secrets (AB-3315)
+        run: bash tests/identity_guard_test.sh
       - name: Skip flags, CloudLinux and pinned versions (AB-2331)
         run: bash tests/skip_and_pin_test.sh
       - name: Contract with bolt-migrate
