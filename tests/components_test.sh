@@ -28,6 +28,9 @@ nok() { FAIL=$((FAIL + 1)); echo "not ok - $1${2:+  [$2]}"; }
 check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else nok "$d"; fi; }
 eq() { if [[ "$2" == "$3" ]]; then ok "$1"; else nok "$1" "expected '$2', got '$3'"; fi; }
 
+# The panel's profile command as far as install.sh reads it.
+echo "--action=status : install, reapply or remove" >"$T/profile-command"
+
 # Runs $2 in a child shell with install.sh loaded and the system commands
 # faked, under install.sh's own set -e, as in a real run. Every faked call is one line in $CHILD_DIR/calls; output in $CHILD_DIR/out.
 child() {
@@ -38,6 +41,7 @@ ADMINBOLT_INSTALL_SOURCE_ONLY=1
 . "$INSTALL_SH"
 REPORT_BOLT_CONFIG="$CHILD_DIR/etc/bolt-config.ini"
 REPORT_MARKER="$CHILD_DIR/marker"
+MARIADB_PROFILE_COMMAND="$T/profile-command"
 bolt-cli() {
     echo "bolt-cli \$*" >>"$CHILD_DIR/calls"
     [[ "\$1" == admin-sso-generate ]] && echo "https://panel.example.com/sso/x"
@@ -65,6 +69,7 @@ left_out() {
 }
 eq "one component" "mail" "$(left_out mail)"
 eq "the components come out in a fixed order" "mail dns ftp" "$(left_out ftp,mail,dns)"
+eq "the database is a component" "ftp database" "$(left_out database,ftp)"
 eq "a component named twice counts once" "dns" "$(left_out dns,dns)"
 for bad in "" "bogus" "web" "Mail" "mail," ",mail" "mail,,dns" "mail dns" "mail,dns " $'mail\nftp' "mail;ftp" "*"; do
     eq "refused: '$(printf '%q' "$bad")'" "" "$(left_out "$bad")"
@@ -78,7 +83,7 @@ echo "# every step of a component exists in Stage 3"
 # A renamed or removed step would otherwise run again although its component
 # was left out. The step id is the third argument of run_or_warn/run_or_fail
 # or the "app_" id of the apps loop.
-stage3=$(sed -n '/^stage_configuration() {/,/^}/p' "$INSTALL_SH")
+stage3=$(sed -n -e '/^stage_configuration() {/,/^}/p' -e '/^stage_configuration_mariadb() {/,/^}/p' "$INSTALL_SH")
 ADMINBOLT_INSTALL_SOURCE_ONLY=1 . "$INSTALL_SH"
 set +e
 for component in $OPTIONAL_COMPONENTS; do
@@ -143,6 +148,34 @@ check "without ftp only: Postfix still installed" ran "manage-postfix --action=i
 check "without ftp only: PowerDNS still installed" ran "manage-powerdns --action=install"
 check "without ftp only: vsftpd left out" bash -c "! grep -qF 'manage-vsftpd ' '$CHILD_DIR/calls'"
 
+# ---------------------------------------------------------------------------
+echo "# Stage 3 without the database"
+# ---------------------------------------------------------------------------
+child stage-db 'database_server_found() { return 1; }; rpm() { return 1; }; LEFT_OUT_COMPONENTS="database"; stage_configuration'
+eq "Stage 3 completes" 0 "$CHILD_RC"
+check "no MariaDB or phpMyAdmin command ran" bash -c "! grep -Ei 'mariadb|mysql|phpmyadmin' '$CHILD_DIR/calls'"
+for c in "manage-postfix --action=install" "manage-powerdns --action=install" "manage-vsftpd --action=install" \
+    "--app-name=adminer" "--app-name=roundcube" "admin-sso-generate"; do
+    check "without the database, still runs: $c" ran "$c"
+done
+check "MariaDB skipped for database" grep -q 'MariaDB: skipped (--without=database)' "$CHILD_DIR/out"
+check "the install counts as completed" grep -q 'Installation Completed Successfully' "$CHILD_DIR/out"
+check "database: printed in Stage 3 order" diff <(printed database) <(printf '%s\n' "bolt-cli manage-mariadb --action=install --series=${DEFAULT_MARIADB_SERIES}" "bolt-php /usr/local/bolt/web/artisan bolt:manage-app --action=install --app-name=phpmyadmin" "bolt-cli manage-mariadb-default-profile --action=reapply")
+check "database: the README lists the printed commands" diff <(printed database) <(readme_listed database)
+
+# The settings of the panel are kept when the database server comes back.
+child stage-profile 'database_server_found() { return 1; }; rpm() { return 1; }; stage_configuration'
+check "the stored settings are applied again" ran "bolt-cli manage-mariadb-default-profile --action=reapply"
+child stage-old-panel 'database_server_found() { return 1; }; rpm() { return 1; }; MARIADB_PROFILE_COMMAND=/nonexistent; stage_configuration'
+check "a panel without reapply gets the action it knows" ran "bolt-cli manage-mariadb-default-profile --action=install"
+
+# A database server that is already here is neither removed nor hidden.
+child db-found 'detect_distribution() { echo "almalinux|9"; }; check_port_8443() { :; }; check_selinux_state() { :; }; probe_external_repositories() { :; }; curl() { :; }
+database_server_found() { echo "MariaDB-server is installed"; }; LEFT_OUT_COMPONENTS="database"; stage_prerequisites; echo WENT-ON'
+eq "a server that has a database server: refused" 1 "$CHILD_RC"
+check "and says which server it found" grep -q 'without=database leaves the database server out, but this server already has one (MariaDB-server is installed)' "$CHILD_DIR/out"
+check "and stops there" bash -c "! grep -q WENT-ON '$CHILD_DIR/out'"
+
 # A skipped required step is no failure: run_or_fail returns without running it.
 child fail-skip 'LEFT_OUT_COMPONENTS="mail"; run_or_fail "echo RAN" "Postfix" postfix; echo "RC=$?"'
 check "run_or_fail skips a left-out step" grep -qx 'RC=0' "$CHILD_DIR/out"
@@ -168,11 +201,19 @@ for bad in "--without=" "--without=bogus" "--without=mail,web" "--without= --wit
     check "refused: $bad, says why" grep -q 'ERROR:.*Invalid --without=' "$CHILD_DIR/out"
     check "refused: $bad, before any stage" bash -c "! grep -q '^LEFT=' '$CHILD_DIR/out'"
 done
+for bad in "--database=mariadb" "--database=mysql8.4" "--mariadb-version=10.11" "--skip-database"; do
+    child main-db-bad "$stub"$'\n'"main --without=database $bad"
+    eq "refused: --without=database $bad (exit 1)" 1 "$CHILD_RC"
+    check "refused: --without=database $bad, says why" grep -q 'ERROR:.*--without=database installs no database server' "$CHILD_DIR/out"
+    check "refused: --without=database $bad, before any stage" bash -c "! grep -q '^LEFT=' '$CHILD_DIR/out'"
+done
+child main-db "$stub"$'\n''main --without=database'
+check "main accepts --without=database" grep -qx 'LEFT=\[database\]' "$CHILD_DIR/out"
 child main-long "$stub"$'\n''main "--without=$(printf "x%.0s" {1..80})"'
 check "a long refused value is shown cut to 40 characters" grep -q "Invalid --without=$(printf 'x%.0s' {1..40}) " "$CHILD_DIR/out"
 out=$(ADMINBOLT_NO_TELEMETRY=1 "$BASH" "$INSTALL_SH" --help 2>&1)
-check "--help names the option" grep -q -- '\[--without=<mail,dns,ftp>\]' <<<"$out"
-for component in mail dns ftp; do
+check "--help names the option" grep -q -- '\[--without=<mail,dns,ftp,database>\]' <<<"$out"
+for component in mail dns ftp database; do
     check "--help describes $component" grep -q "^  ${component}: " <<<"$out"
 done
 
@@ -219,6 +260,8 @@ eq "mail left out, Postfix and Dovecot absent: ready" 0 "$(ready no-mail 'postfi
 # mysql), and MariaDB answers to all three, so "down" is all three inactive.
 eq "mail left out, database down: not ready" 1 "$(ready no-mail-db-down 'postfix dovecot mariadb mysqld mysql' 'mail')"
 eq "mail left out, database under mysqld only: ready" 0 "$(ready no-mail-mysqld 'postfix dovecot mariadb mysql' 'mail')"
+eq "database left out and absent: ready" 0 "$(ready no-db 'mariadb mysqld mysql' 'database')"
+eq "database left out, Postfix down: not ready" 1 "$(ready no-db-postfix-down 'postfix mariadb mysqld mysql' 'database')"
 eq "dns left out does not drop mail from the check" 1 "$(ready dns-only 'dovecot' 'dns')"
 
 echo
