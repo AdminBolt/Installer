@@ -1199,6 +1199,10 @@ _report_readiness_check() {
 report_init() {
     _report_timed _report_init 2>/dev/null || true
     trap report_on_exit EXIT
+    # A write to an output that is gone (its reader was stopped with the
+    # install) fails instead of killing the shell before the exit handler ran.
+    # Commands started from here keep the default.
+    trap : PIPE
 }
 # Stage 1 let the install go on: what report_init held back is kept now.
 report_keep() {
@@ -1236,7 +1240,8 @@ report_step_cutover() {
     } 2>/dev/null || true
 }
 report_write_panel_settings() { _report_write_panel_settings 2>/dev/null || true; }
-report_readiness_check() { _report_timed _report_readiness_check 2>/dev/null || true; }
+# Its output is not hidden here: stopped by Ctrl+C, the exit handler speaks through it.
+report_readiness_check() { _report_timed _report_readiness_check || true; }
 
 # Succeeds when every process in these ss lines runs in the bolt-nginx service.
 # The name alone does not tell: any other nginx is called nginx as well. A line
@@ -2411,7 +2416,9 @@ run_or_warn() {
     # tee through a process substitution rather than a pipe: the command still
     # runs in this shell, so an assignment it makes survives, and its output
     # still streams live while a copy is kept for the summary (AB-1379).
-    eval "$cmd" > >(tee "$out") 2>&1 || rc=$?
+    # tee outlives a Ctrl+C or a stop of the whole group: the installer then
+    # ends inside this command, and what it says at its end goes through tee.
+    eval "$cmd" > >(trap '' INT TERM; tee "$out") 2>&1 || rc=$?
     wait $! 2>/dev/null || true
     if [ "$rc" -eq 0 ]; then
         print_success "$desc completed"; report_step_result "$step" ok

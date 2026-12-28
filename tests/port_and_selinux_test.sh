@@ -122,6 +122,37 @@ selinux Enforcing SELINUX=enforcing 'kill -TERM $$; sleep 1'
 eq "stopped by a signal: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
 selinux Enforcing SELINUX=enforcing 'kill -HUP $$; sleep 1'
 eq "the terminal closed: mode and setting are back" "Enforcing SELINUX=enforcing" "$MODE $LINE"
+# Ctrl+C reaches the whole group: the installer, the command of the step and
+# the tee that copies its output. What the installer says at its end must not
+# get lost with that tee.
+interrupted() { # $1 signal, $2 ADMINBOLT_NO_TELEMETRY, $3 the step, $4 reader of all output (default cat to a file); sets OUT and MODE
+    local pid
+    selinux Enforcing SELINUX=enforcing "$3"
+    echo Enforcing >"$T/mode"
+    printf 'SELINUX=enforcing\n' >"$T/selinux.config"
+    rm -f "$T/ready"
+    set -m
+    ADMINBOLT_NO_TELEMETRY=$2 ADMINBOLT_INSTALL_REPORT_URL=http://127.0.0.1:9/ "$BASH" -c '"$BASH" "$1" 2>&1 | eval "$2" >"$3"' _ "$T/child.sh" "${4:-trap '' INT TERM; cat}" "$T/out" &
+    pid=$!
+    set +m
+    for _ in $(seq 1 100); do if [[ -e "$T/ready" ]]; then break; fi; sleep 0.1; done
+    sleep 0.3
+    kill -s "$1" -- "-$pid"
+    wait "$pid" 2>/dev/null
+    for _ in $(seq 1 60); do if ! pgrep -g "$pid" >/dev/null; then break; fi; sleep 0.1; done
+    OUT=$(cat "$T/out") MODE=$(cat "$T/mode")
+}
+for signal in INT TERM; do
+    for quiet in "" 1; do
+        for step in "run_or_warn \"touch '$T/ready'; sleep 3\" Step" "run_or_fail \"touch '$T/ready'; sleep 3\" Step"; do
+            interrupted "$signal" "$quiet" "$step"
+            eq "$signal in ${step%% *} (no telemetry: ${quiet:-0}): SELinux is back" Enforcing "$MODE"
+            has "$signal in ${step%% *} (no telemetry: ${quiet:-0}): and the line says so" "SELinux: enforcing again, as before the install." "$OUT"
+            interrupted "$signal" "$quiet" "$step" cat
+            eq "$signal in ${step%% *} (no telemetry: ${quiet:-0}), the reader of the output is stopped too: SELinux is back" "Enforcing SELINUX=enforcing" "$MODE $(cat "$T/selinux.config")"
+        done
+    done
+done
 selinux Enforcing SELINUX=enforcing 'CRITICAL_FAILED=1'
 eq "ended with a failed critical component: back" "1 Enforcing SELINUX=enforcing" "$RC $MODE $LINE"
 has "and says it before a component is installed by hand" "before you install the failed component by hand" "$OUT"
