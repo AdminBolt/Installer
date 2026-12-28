@@ -204,7 +204,8 @@ child() { new_child "$1" "$2"; run_child; }
 # Events of the last child: the spool copy when there is one, otherwise what the fake curl received.
 spool_events() { cat "$CHILD_DIR"/spool/adminbolt-install-report/*/events/*.json 2>/dev/null | jq -cs 'sort_by(.event_id)[]'; }
 sent_events() { cat "$CHILD_DIR"/fake/req/* 2>/dev/null | jq -cs 'sort_by(.event_id)[]'; }
-event() { spool_events | jq -c "select(.type == \"$1\")" | tail -n 1; }
+kept_events() { if compgen -G "$CHILD_DIR/spool/adminbolt-install-report/*" >/dev/null; then spool_events; else sent_events; fi; }
+event() { kept_events | jq -c "select(.type == \"$1\")" | tail -n 1; }
 sent_event() { sent_events | jq -c "select(.type == \"$1\")" | tail -n 1; }
 field() { jq -r "$2 | if type == \"array\" then join(\",\") else tostring end" <<<"$1"; }
 
@@ -459,7 +460,7 @@ eq "panel not answering: readiness_check_failed" readiness_check_failed "$(field
 child port '
 report_init
 report_step_result parse_arguments ok
-ss() { printf "tcp LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"httpd\",pid=1,fd=3))\n"; }
+ss() { printf "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port Process\ntcp LISTEN 0 128 0.0.0.0:8443 0.0.0.0:* users:((\"httpd\",pid=1,fd=3))\n"; }
 check_port_8443'
 fin=$(event install_finished)
 eq "port 8443 taken: port_in_use" "failed check_port_8443 port_in_use 1" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason) $(field "$fin" .exit_code)"
@@ -744,6 +745,45 @@ child help 'main --help'
 check "--help: nothing reported" test ! -e "$CHILD_DIR/spool"
 child unknownflag 'main --whatever=1'
 eq "unknown option (AB-4554): invalid_argument" invalid_argument "$(field "$(event install_finished)" .reason)"
+
+# Whatever the installer refuses before its first change leaves nothing of the
+# report on the server; the result itself is sent all the same.
+left_behind() { (cd "$CHILD_DIR" && find spool units libexec marker state etc/bolt -mindepth 0 ! -type d -o -name adminbolt-install-report 2>/dev/null | paste -sd' ' -); }
+refused() { # $1 what, $2 the reason expected, $3 script body
+    child "refused" "REPORT_MARKER=$T/refused/state/marker
+$3"
+    eq "$1: reported, exit 1" "failed $2 1" "$(field "$(sent_event install_finished)" .result) $(field "$(sent_event install_finished)" .reason) $CHILD_RC"
+    eq "$1: started, stage and result are sent" "install_started stage_finished install_finished" "$(sent_events | jq -r .type | paste -sd' ' -)"
+    eq "$1: no file, no timer, no directory" " no" "$(left_behind) $([[ -e "$CHILD_DIR/spool" || -e "$CHILD_DIR/state" || -e "$CHILD_DIR/libexec" ]] && echo yes || echo no)"
+    check "$1: systemd is not touched" bash -c '! grep -qE "daemon-reload|enable" "$1" 2>/dev/null' _ "$CHILD_DIR/fake/systemctl.log"
+    rm -rf "$CHILD_DIR"
+}
+for args in -x '--source staging' --source=nope --source= --version= '--version=a;b' --package= --package=bolt-php= --agent-version= \
+    --database= --database=oracle '--database=mysql8.0 --skip-database' --mariadb-version=9 --without=web --email=x --admin-username=A; do
+    refused "$args" invalid_argument "main ${args//;/\\;}"
+done
+# The real Stage 1 without its question for root; ends at the check named.
+stage1='eval "$(declare -f stage_prerequisites | sed "s/\"\$EUID\" -ne 0/1 -eq 0/")"
+detect_distribution() { echo "almalinux|9.4"; }
+check_selinux_state() { :; }; probe_external_repositories() { :; }; database_skip_decide() { :; }; check_existing_server() { :; }; check_port_8443() { :; }'
+refused "a system that is not supported" unsupported_os "$stage1; detect_distribution() { return 1; }; main"
+refused "port 8443 in use" port_in_use "$stage1; check_port_8443() { report_step_start check_port_8443; report_fail check_port_8443 port_in_use; exit 1; }; main"
+refused "a bad --ssh-key=" invalid_argument "$stage1; ssh_key_load() { return 1; }; main --ssh-key=nokey"
+refused "a server with a database for --database=mysql8.0" invalid_argument "$stage1; database_skip_decide() { SKIP_DATABASE=1; }; main --database=mysql8.0"
+
+# Once Stage 1 has passed the report is kept, the start included, and sent once.
+child kept 'stage_prerequisites() { sleep 1; }
+stage_install_base_packages() { [[ -e "$REPORT_MARKER" ]] && echo MARKER; report_step_start agent_install; report_fail; exit 1; }
+main'
+eq "a failure after Stage 1: kept, from the start on" "install_started stage_finished stage_finished install_finished" "$(spool_events | jq -r .type | paste -sd' ' -)"
+eq "a failure after Stage 1: each event sent once" "1 2 3 4" "$(cat "$CHILD_DIR"/fake/req/* | jq -r .event_id | sort -n | paste -sd' ' -)"
+eq "a failure after Stage 1: every event marked as sent" 4 "$(ls "$CHILD_DIR"/spool/adminbolt-install-report/*/sent | wc -l | tr -d ' ')"
+check "a failure after Stage 1: the timer is there" test -e "$CHILD_DIR/units/adminbolt-install-report.timer"
+check "a failure after Stage 1: the marker was there" grep -q MARKER "$CHILD_DIR/out"
+child kept_image 'stage_prerequisites() { :; }
+stage_install_base_packages() { exit 1; }
+main --channel=image-build'
+check "an image build keeps nothing after Stage 1 either" test ! -e "$CHILD_DIR/spool" -a ! -e "$CHILD_DIR/libexec"
 echo test >"$T/marker-other"
 child othermarker "REPORT_MARKER=$T/marker-other; main --source=nope"
 check "an exit before this run creates the marker leaves another run's marker alone" test -e "$T/marker-other"

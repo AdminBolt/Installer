@@ -111,6 +111,12 @@ Stage 1 checks that the external package repositories answer (Remi for PHP, EPEL
 
 Stage 1 also refuses to start when `/etc/selinux/config` sets `SELINUX=enforcing` or `permissive` and `semanage` cannot use the SELinux policy store: the Postfix, Dovecot and Rspamd steps would fail. Install the policy (`dnf install selinux-policy-targeted`) or set `SELINUX=disabled`.
 
+The installer switches SELinux off for AdminBolt and says so. The mode and the `SELINUX=` line from before are kept until the install has succeeded, and are put back when it fails, is interrupted, or ends with a failed critical component. After a run that was killed they are in `/var/lib/adminbolt-installer/selinux-before-install`, and the next failed run puts them back.
+
+Port 8443 has to be free or held by AdminBolt's own `bolt-nginx` service (a reinstall). Another program on it, another nginx included, stops the install before anything is changed, and so does a list of listening ports that cannot be read.
+
+Before the first change the installer prints the chosen channel and version (`Selected: channel ..., bolt-panel ...`) and writes the same line to the system log (`journalctl -t adminbolt-install`). `--version=`, `--source=` and `--package=` without a value are refused.
+
 ## Install flow
 
 The installer runs in 3 stages:
@@ -189,7 +195,7 @@ A cPanel conversion (`--cpanel-conversion`, or cPanel installed and `--skip-apac
 
 No hostname, e-mail address, password, licence key or command output is sent. Sending never changes the install: errors are ignored, intermediate events go out in the background, and only the final event waits (at most 5 seconds).
 
-As root, the events are also kept in `/var/lib/adminbolt-install-report/` (root only), and the `adminbolt-install-report.timer` systemd timer resends undelivered events every 15 minutes for 24 hours (each run at most 4 minutes; the service is limited to 5 minutes, 64 MB and 20 % of one CPU), then removes itself, its service and `/usr/local/libexec/adminbolt/install-report-send`. The install ID is written to `/etc/bolt/bolt-config.ini` as `BOLT_INSTALL_ID`, with `BOLT_INSTALL_MACHINE` (SHA-256 of the machine ID in `/etc/machine-id`, without the newline), so a server booted from an image of this one does not report under its ID.
+As root, once Stage 1 has passed, the events are also kept in `/var/lib/adminbolt-install-report/` (root only), and the `adminbolt-install-report.timer` systemd timer resends undelivered events every 15 minutes for 24 hours (each run at most 4 minutes; the service is limited to 5 minutes, 64 MB and 20 % of one CPU), then removes itself, its service and `/usr/local/libexec/adminbolt/install-report-send`. The install ID is written to `/etc/bolt/bolt-config.ini` as `BOLT_INSTALL_ID`, with `BOLT_INSTALL_MACHINE` (SHA-256 of the machine ID in `/etc/machine-id`, without the newline), so a server booted from an image of this one does not report under its ID. An install that stops before that (an option it refuses, port 8443 in use, a server that is not supported) reports its result directly and leaves no file, timer or directory on the server.
 
 With `--channel=image-build` (building a server image) the run reports only directly: no spool, no timer and no install ID are left on disk, since every server booted from the image would inherit them.
 
