@@ -276,6 +276,9 @@ REPORT_START=0
 REPORT_EVENT_SEQ=0
 REPORT_EVENTS=()
 REPORT_LAUNCHED=()
+# Set by main until Stage 1 has passed: the report is sent, and nothing of it
+# is kept on the server, so an install that is refused leaves no file behind.
+REPORT_KEEP_LATER=0
 REPORT_PIDS=""
 REPORT_STAGE=""
 REPORT_STAGE_START=0
@@ -581,8 +584,9 @@ _report_send_bg() {
     else
         (
             set +e
-            printf '%s' "$json" | _report_post @- >/dev/null
+            _report_delivered "$(printf '%s' "$json" | _report_post @-)"
         ) </dev/null >/dev/null 2>&1 &
+        REPORT_LAUNCHED[id]=$!
     fi
     REPORT_PIDS+=" $!"
 }
@@ -1012,6 +1016,23 @@ _report_put_timer() {
     _report_bounded systemctl enable --now "$REPORT_UNIT_NAME.timer" </dev/null >/dev/null 2>&1
 }
 
+# From here on the events are kept in the spool, those sent so far included,
+# and the timer resends them. Without a spool they are only sent.
+_report_keep() {
+    local id
+    REPORT_OWNER_UID=$(id -u)
+    _report_spool_init || return 0
+    REPORT_MODE="spool"
+    for id in "${!REPORT_EVENTS[@]}"; do
+        _report_spool_write "$id" "${REPORT_EVENTS[$id]}" || true
+        # One still on its way is sent again at the end; the receiver counts it once.
+        if ! kill -0 "${REPORT_LAUNCHED[$id]}" 2>/dev/null && wait "${REPORT_LAUNCHED[$id]}" 2>/dev/null; then
+            ( umask 077; _report_cd_install_dir && : >"sent/$id" ) </dev/null >/dev/null 2>&1
+        fi
+    done
+    _report_install_timer || true
+}
+
 _report_init() {
     REPORT_START=$(date +%s)
     if _report_in_list "$REPORT_CHANNEL_ARG" "$REPORT_CHANNELS"; then
@@ -1040,13 +1061,8 @@ _report_init() {
         # the build's events from each of them); events are sent directly.
         REPORT_MODE="memory"
     else
-        REPORT_OWNER_UID=$(id -u)
-        if _report_spool_init; then
-            REPORT_MODE="spool"
-            _report_install_timer || true
-        else
-            REPORT_MODE="memory"
-        fi
+        REPORT_MODE="memory"
+        ((REPORT_KEEP_LATER)) || _report_keep
     fi
     trap '_report_on_int "$?"' INT
     trap '_report_on_signal TERM' TERM
@@ -1183,6 +1199,13 @@ _report_readiness_check() {
 report_init() {
     _report_timed _report_init 2>/dev/null || true
     trap report_on_exit EXIT
+}
+# Stage 1 let the install go on: what report_init held back is kept now.
+report_keep() {
+    ((REPORT_KEEP_LATER)) || return 0
+    REPORT_KEEP_LATER=0
+    [[ "$REPORT_MODE" == memory && "$REPORT_CHANNEL" != image-build ]] || return 0
+    _report_timed _report_keep 2>/dev/null || true
 }
 report_stage_begin() { [[ "$REPORT_MODE" == off ]] || { _report_stage_end 2>/dev/null; _report_stage_begin "$1"; } || true; }
 report_stage_end() { _report_stage_end 2>/dev/null || true; }
@@ -4370,6 +4393,9 @@ main() {
     done
 
     # Install report: ID, start event, signal traps and the one EXIT trap.
+    # Up to the end of Stage 1 it writes nothing: an option that is refused
+    # there, or a server the installer refuses, stays as it was.
+    REPORT_KEEP_LATER=1
     report_init
     report_step_start parse_arguments
 
@@ -4512,6 +4538,17 @@ main() {
         exit 1
     fi
 
+    report_step_result parse_arguments ok
+    announce_selection
+
+    echo -e "\n${BOLD}AdminBolt Staged Install (Stage 1 → 2 → 3)${NC}\n"
+    TOTAL_START=$(date +%s)
+
+    SECTION_START=$(date +%s)
+    stage_prerequisites
+    time_section_end "Stage 1: Prerequisites"
+
+    report_keep
     # bolt-agent's %post (Stage 2) starts the box with a self-signed
     # certificate and requests the real one in the background, so a slow or
     # unreachable ACME endpoint never blocks this script (AB-1652). That
@@ -4524,18 +4561,9 @@ main() {
     # directory) since it marks this install.sh run as a whole, not
     # anything specific to the agent package. The EXIT trap set by
     # report_init removes it (only once this run has created it).
-    report_step_result parse_arguments ok
-    announce_selection
     mkdir -p "$(dirname "$REPORT_MARKER")"
     touch "$REPORT_MARKER"
     INSTALL_MARKER_CREATED=1
-
-    echo -e "\n${BOLD}AdminBolt Staged Install (Stage 1 → 2 → 3)${NC}\n"
-    TOTAL_START=$(date +%s)
-
-    SECTION_START=$(date +%s)
-    stage_prerequisites
-    time_section_end "Stage 1: Prerequisites"
 
     report_stage_begin packages
     SECTION_START=$(date +%s)
