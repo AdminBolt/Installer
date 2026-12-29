@@ -75,6 +75,9 @@ OS_RELEASE_FILE="/etc/os-release"
 readonly EPEL_RELEASE_URL="https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm"
 # AB-2106: --ssh-key= value (a public key, or an https:// URL serving keys); empty = no SSH changes.
 SSH_KEY_ARG=""
+# The option the key came from, for messages; device:inode of its file (--ssh-key-file).
+SSH_KEY_OPT="--ssh-key"
+SSH_KEY_INODE=""
 # Validated key lines and their SHA256 fingerprints, filled in Stage 1.
 SSH_KEYS=""
 SSH_KEY_FPS=""
@@ -1413,6 +1416,10 @@ _home_first_data_file() {
     done
     name=$(_installer_own_path)
     if [[ -n "$name" ]]; then args+=(-path "$(_find_literal "$name")" -prune -o); fi
+    # Nor is the key file this install was given (--ssh-key-file).
+    if [[ -n "$SSH_KEY_INODE" && "${SSH_KEY_INODE%:*}" == "$(stat -Lc %d -- "$dir" 2>/dev/null)" ]]; then
+        args+=(-type f -inum "${SSH_KEY_INODE#*:}" -o)
+    fi
     # -H: a home that is a symlink is followed, inside it nothing is.
     find -H "$dir" -mindepth 1 "${args[@]}" -type f -print -quit 2>/dev/null
     return 0
@@ -1781,36 +1788,104 @@ detect_distribution() {
 # locked out of their own server. Other users (hosting accounts) keep their
 # password login, and root login itself stays under the panel's SSH settings.
 
-# Read --ssh-key= into SSH_KEYS / SSH_KEY_FPS. Every non-comment line must be
-# a plain public key: no authorized_keys options (command=, from=, ...).
+# 0 when nobody but root and the user who runs sudo can change or replace $1:
+# it and every directory above it belong to one of them and nobody else may
+# write there (a sticky directory, as /tmp, keeps their files from others).
+# A path with a link in it is refused: who controls the link is not checked.
+_only_root_can_change() {
+    local path owner mode
+    path=$(realpath -s -- "$1" 2>/dev/null) && [[ "$path" == "$(realpath -- "$1" 2>/dev/null)" ]] || return 1
+    while :; do
+        read -r owner mode < <(stat -c '%u %A' -- "$path" 2>/dev/null) || return 1
+        [[ "$owner" == 0 || "$owner" == "$EUID" || "$owner" == "${SUDO_UID:-0}" ]] || return 1
+        [[ "$mode" == ?????-??-* || "$mode" == d*[tT] ]] || return 1
+        [[ "$path" != / ]] || return 0
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+}
+
+# --ssh-key-file=$1: puts what the file holds into SSH_KEY_ARG, as if it came
+# with --ssh-key=, before anything on the server is changed. The file decides
+# who signs in as root, so nobody else may be able to change it, and when it
+# holds an address, which may hold a token, nobody else may be able to read it.
+# No message shows the path or the content.
+ssh_key_read_file() {
+    local LC_ALL=C data inode mode
+    if [[ ! -f "$1" ]]; then
+        print_error "--ssh-key-file: not a file"
+        return 1
+    fi
+    if ! _only_root_can_change "$1"; then
+        print_error "--ssh-key-file: other users may be able to change or replace the file. It and the directories above it must belong to root and only root may write them, and the path must have no links: for example a file in /root with mode 600"
+        return 1
+    fi
+    # Inode, mode and content of the same open file; the "x" keeps an empty
+    # content apart from a failed read. The time limit is for a pipe put in
+    # the file's place after the checks above.
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%d:%i %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
+        print_error "--ssh-key-file: the file cannot be read"
+        return 1
+    fi
+    read -r inode mode <<<"${data%%$'\n'*}"
+    data="${data#*$'\n'}"
+    data="${data%x}"
+    if ((${#data} > 65536)); then
+        print_error "--ssh-key-file: the file is larger than 64 KB"
+        return 1
+    fi
+    if [[ -z "${data//[[:space:]]/}" ]]; then
+        print_error "--ssh-key-file: the file is empty"
+        return 1
+    fi
+    if [[ "$data" =~ ^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*:// && "$mode" != ????------* ]]; then
+        print_error "--ssh-key-file: other users can read the address in the file (chmod 600)"
+        return 1
+    fi
+    SSH_KEY_ARG="$data"
+    SSH_KEY_INODE="$inode"
+    SSH_KEY_OPT="--ssh-key-file"
+}
+
+# Read SSH_KEY_ARG into SSH_KEYS / SSH_KEY_FPS. Every non-comment line must be
+# a plain public key: no authorized_keys options (command=, from=, ...). An
+# https:// address may hold a token (AB-3305): curl gets it on stdin, and no
+# message shows the address or anything that was given or downloaded.
 ssh_key_load() {
-    local raw line tmp fp keys="" fps=""
+    local raw="$SSH_KEY_ARG" url esc line tmp fp rc=0 n=0 keys="" fps=""
     local key_re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( [^[:cntrl:]]*)?$'
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         print_error "ssh-keygen not found; cannot check --ssh-key"
         return 1
     fi
-    if [[ "$SSH_KEY_ARG" == https://* ]]; then
-        if ! raw=$(curl -fsSL --proto =https --proto-redir =https --max-time 30 "$SSH_KEY_ARG"); then
-            print_error "Could not download the SSH key from ${SSH_KEY_ARG}"
+    url="${raw#"${raw%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    if [[ "$url" == https://* ]]; then
+        if [[ "$url" == *[[:space:][:cntrl:]]* ]]; then
+            print_error "${SSH_KEY_OPT}: an https:// URL must be the only thing given, on one line and without spaces"
             return 1
         fi
-    elif [[ "$SSH_KEY_ARG" == *://* ]]; then
-        print_error "--ssh-key takes a public key or an https:// URL"
+        esc="${url//\\/\\\\}"
+        esc="${esc//\"/\\\"}"
+        raw=$(printf 'url = "%s"\n' "$esc" | curl -fsL --proto =https --proto-redir =https --max-time 30 -K - 2>/dev/null) || rc=$?
+        if ((rc)); then
+            print_error "Could not download the SSH key from the https:// URL given with ${SSH_KEY_OPT} (curl exit code ${rc})"
+            return 1
+        fi
+    elif [[ "$url" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
+        print_error "${SSH_KEY_OPT} takes a public key or an https:// URL"
         return 1
-    else
-        raw="$SSH_KEY_ARG"
     fi
     tmp=$(mktemp)
     while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
         line="${line%$'\r'}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [[ -z "$line" || "$line" == \#* ]] && continue
-        printf '%s\n' "$line" >"$tmp"
-        if [[ ! "$line" =~ $key_re ]] || ! fp=$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null | awk '{print $2}') || [[ -z "$fp" ]]; then
+        if [[ ! "$line" =~ $key_re ]] || ! printf '%s\n' "$line" >"$tmp" || ! fp=$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null | awk '{print $2}') || [[ -z "$fp" ]]; then
             rm -f "$tmp"
-            print_error "--ssh-key: not an SSH public key: ${line:0:60} (put the whole key in quotes: --ssh-key=\"ssh-ed25519 AAAA... comment\")"
+            print_error "${SSH_KEY_OPT}: line ${n} is not an SSH public key (one key per line, the whole key: ssh-ed25519 AAAA... comment; with --ssh-key= in quotes)"
             return 1
         fi
         keys+="${line}"$'\n'
@@ -1818,7 +1893,7 @@ ssh_key_load() {
     done <<<"$raw"
     rm -f "$tmp"
     if [[ -z "$keys" ]]; then
-        print_error "--ssh-key: no SSH public key found"
+        print_error "${SSH_KEY_OPT}: no SSH public key found"
         return 1
     fi
     SSH_KEYS="$keys"
@@ -4078,7 +4153,7 @@ agent_db_credentials_from_my_cnf() {
 
 # ---------- Main ----------
 print_usage() {
-    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp,database>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
+    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp,database>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL> | --ssh-key-file=<file>] [--admin-username=<name|random>] [--force-existing-server]"
     echo "AlmaLinux 9 / Rocky Linux 9 / CloudLinux 9. Stages: 1=ready check, 2=(2.1 settings, 2.2 prereq packages, 2.3 bolt packages), 3=post-install."
     echo "If --version is not provided, latest bolt-panel from repo is installed."
     echo "If --source is not provided, the bolt-repo RPM from adminbolt is used (default). Otherwise the repos point at that channel: stable is production (the same packages as the default), staging and testing are the pre-release channels (PR builds: testing)."
@@ -4101,6 +4176,7 @@ print_usage() {
     echo "The installer reports its progress and result (no hostnames, e-mail addresses or passwords) to AdminBolt; --no-telemetry (or ADMINBOLT_NO_TELEMETRY=1) turns this off for the installer and the panel."
     echo "If --admin-username is not provided, the first panel administrator is named admin. --admin-username=random names it admin- plus 6 random characters; any other value is used as the name (3-32 characters: lowercase letters, numbers, dots, dashes or underscores, starting with a letter; not a reserved system name, a hosting account or an existing Linux user). The setup wizard can still rename it."
     echo "If --ssh-key is provided (a public key, or an https:// URL serving keys), the key is added to root's authorized_keys; SSH password login for root is turned off at the end only after a root sign-in with that key is seen (at a terminal the installer waits up to 10 minutes for one), otherwise it stays on."
+    echo "--ssh-key-file=<file> reads the public key or the https:// URL from a file instead. Use it for a URL that holds a token: the command line can be read by every user of the server while the installer runs. The file must belong to root, with mode 600."
 }
 
 # email_valid <address>: true when the panel's trial request takes the address
@@ -4134,6 +4210,7 @@ main() {
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
+    local ssh_key_file="" ssh_key_shown=0
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4219,8 +4296,20 @@ main() {
                 ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
+                if [[ "$SSH_KEY_ARG" == *://* ]]; then ssh_key_shown=1; fi
                 if [[ -z "$SSH_KEY_ARG" ]]; then
                     print_error "--ssh-key= needs a public key or an https:// URL"
+                    print_usage
+                    exit 1
+                fi
+                ;;
+            --ssh-key-file=* | --ssh-key-file)
+                # "--ssh-key-file /root/key" would otherwise install without
+                # the key and without a word.
+                ssh_key_file="${arg#--ssh-key-file}"
+                ssh_key_file="${ssh_key_file#=}"
+                if [[ -z "$ssh_key_file" ]]; then
+                    print_error "--ssh-key-file= needs the path of a file with a public key or an https:// URL"
                     print_usage
                     exit 1
                 fi
@@ -4244,6 +4333,16 @@ main() {
         esac
         PREVIOUS_ARG="$arg"
     done
+    if ((ssh_key_shown)); then
+        echo -e "${YELLOW}WARNING:${NC} Other users of this server can read the address given with --ssh-key in the process list. If it holds a token, put it into a file only root can read and use --ssh-key-file=<file>."
+    fi
+    if [[ -n "$ssh_key_file" ]]; then
+        if [[ -n "$SSH_KEY_ARG" ]]; then
+            print_error "--ssh-key and --ssh-key-file cannot be used together"
+            exit 1
+        fi
+        ssh_key_read_file "$ssh_key_file" || exit 1
+    fi
 
     # Install report: ID, start event, signal traps and the one EXIT trap.
     report_init

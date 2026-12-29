@@ -9,7 +9,7 @@
 # ADMINBOLT_INSTALL_SOURCE_ONLY=1 and runs under its own set -e.
 #
 #   docker run --rm -v "$PWD":/src:ro almalinux:9 bash -c \
-#     'dnf -y -q install openssh-server >/dev/null && ssh-keygen -A && ADMINBOLT_SSH_KEY_TEST=1 bash /src/tests/ssh_key_test.sh'
+#     'dnf -y -q install openssh-server openssl >/dev/null && ssh-keygen -A && ADMINBOLT_SSH_KEY_TEST=1 bash /src/tests/ssh_key_test.sh'
 #
 # INSTALL_SH=/path/to/install.sh runs the same tests against another copy.
 #
@@ -24,11 +24,19 @@ if [[ "${ADMINBOLT_SSH_KEY_TEST:-}" != 1 || "$EUID" -ne 0 || ! -d /etc/ssh/sshd_
 fi
 
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
+SERVER=
+trap '[[ -z "$SERVER" ]] || kill "$SERVER"; rm -rf "$T"' EXIT
+REAL_CURL=$(command -v curl)
+export REAL_CURL
 DROP_IN_DIR=/etc/ssh/sshd_config.d
 mkdir -p "$T/bin"
 cat >"$T/bin/curl" <<'EOF'
 #!/bin/bash
+printf '%s\n' "$@" >>"$FAKE/curl.argv"
+# Like curl, the configuration comes from stdin only when asked for.
+case " $* " in *" -K - "*) cat >"$FAKE/curl.stdin" ;; esac
+[[ ! -e "$FAKE/curl_real" || " $* " != *" -K - "* ]] || exec "$REAL_CURL" "$@" <"$FAKE/curl.stdin"
+echo "curl: (22) error for $(cat "$FAKE/curl.stdin")" >&2
 cat "$FAKE/curl_body" 2>/dev/null
 exit "$(cat "$FAKE/curl_rc" 2>/dev/null || echo 0)"
 EOF
@@ -42,6 +50,10 @@ cat >"$T/bin/journalctl" <<'EOF'
 echo "$*" >>"$FAKE/journalctl.args"
 cat "$FAKE/auth.log" 2>/dev/null
 EOF
+# The other programs the key passes through run as they are; their arguments are recorded.
+for p in ssh-keygen awk cat stat mktemp rm realpath find sed grep date tr head dirname timeout bash; do
+    printf '#!/bin/bash\n[[ -z "${FAKE:-}" ]] || printf "%%s\\n" "$@" >>"$FAKE/helpers.argv"\nexec %s "$@"\n' "$(command -v "$p")" >"$T/bin/$p"
+done
 chmod +x "$T/bin/"*
 
 ssh-keygen -q -t ed25519 -N '' -C k1 -f "$T/k1" && ssh-keygen -q -t ed25519 -N '' -C k2 -f "$T/k2" && ssh-keygen -q -t ed25519 -N '' -C k3 -f "$T/k3"
@@ -86,7 +98,8 @@ check "literal key kept and fingerprinted" out_has "$K1"$'\n'"|$FP1"
 
 run_case load-garbage "SSH_KEY_ARG='hello world'; ssh_key_load"
 eq "garbage refused" 1 "$RC"
-check "garbage named in the error" out_has "not an SSH public key: hello world"
+check "garbage: the line is named" out_has "--ssh-key: line 1 is not an SSH public key"
+check "garbage is not shown" not_out_has "hello world"
 
 run_case load-options "SSH_KEY_ARG='command=\"/bin/sh\" $K1'; ssh_key_load"
 eq "key with authorized_keys options refused" 1 "$RC"
@@ -102,12 +115,153 @@ mkdir -p "$T/load-url"
 printf '# keys\n\n%s\r\n  %s  \n' "$K1" "$K2" >"$T/load-url/curl_body"
 run_case load-url "SSH_KEY_ARG='https://example.com/keys'; ssh_key_load && grep -c . <<<\"\$SSH_KEYS\" && grep -cF -e '$K1' -e '$K2' <<<\"\$SSH_KEYS\""
 eq "URL with two keys, a comment, CRLF and spaces accepted" 0 "$RC"
-check "both keys read from the URL" test "$(tr -d '\r' <"$FAKE/out")" == $'2\n2'
+check "both keys read from the URL" test "$(grep -v WARNING "$FAKE/out" | tr -d '\r')" == $'2\n2'
 
 echo 22 >"$T/load-url/curl_rc"
 run_case load-url "SSH_KEY_ARG='https://example.com/keys'; ssh_key_load"
 eq "failed download refused" 1 "$RC"
 check "failed download named" out_has "Could not download the SSH key"
+check "failed download: curl's exit code" out_has "curl exit code 22"
+
+# ---- AB-3305: an address with a token, in no argument and no message ----
+URL='https://keys.example.com/k?t=c4n"ary\33&05'
+CONF='url = "https://keys.example.com/k?t=c4n\"ary\\33&05"'
+# The whole way from the command line: main parses the options, Stage 1 is
+# cut down to its key check, with the same report around it.
+RUN="stage_prerequisites() { report_step_start parse_arguments; ssh_key_load || { report_fail parse_arguments invalid_argument; exit 1; }; printf 'FPS=%s' \"\$SSH_KEY_FPS\"; exit 0; }
+REPORT_DIR=\"\$FAKE/spool\" REPORT_UNIT_DIR=\"\$FAKE/units\" REPORT_SENDER=\"\$FAKE/send\" REPORT_MARKER=\"\$FAKE/marker\"
+main"
+clean() { # the address and what it returned are nowhere but on curl's stdin
+    check "$1: programs were recorded" test -s "$FAKE/helpers.argv"
+    check "$1: the install report was on" test -n "$(find "$FAKE/spool" -name "*.json")"
+    check "$1: no part of the address or the answer in the arguments of a program" test -z "$(grep -aE 'c4n|keys\.example|b0dy' "$FAKE/curl.argv" "$FAKE/helpers.argv")"
+    check "$1: nothing of the address or the answer on screen or in a file" test -z "$(grep -raElE 'c4n|keys\.example|b0dy' "$FAKE" | grep -vE '/(url|curl_body|curl.stdin)$')"
+    eq "$1: address on stdin" "$CONF" "$(cat "$FAKE/curl.stdin")"
+}
+for from in arg file; do
+    if [[ "$from" == arg ]]; then OPT="--ssh-key=\"\$(<\"\$FAKE/url\")\""; else OPT="--ssh-key-file=\"\$FAKE/url\""; fi
+    for c in ok wrong html empty fail; do
+        F="$T/url-$from-$c"
+        mkdir -p "$F"
+        (umask 077; printf '%s\n' "$URL" >"$F/url")
+        case "$c" in
+            ok) echo "$K1" >"$F/curl_body" ;;
+            wrong) printf '%s\nb0dy \\e[2J\n' "$K1" >"$F/curl_body" ;;
+            html) echo '<html>b0dy</html>' >"$F/curl_body" ;;
+            empty) : >"$F/curl_body" ;;
+            fail) echo 22 >"$F/curl_rc"; echo b0dy >"$F/curl_body" ;;
+        esac
+        run_case "url-$from-$c" "$RUN $OPT"
+        clean "$from, $c"
+        if [[ "$c" == ok ]]; then
+            eq "$from: key downloaded" 0 "$RC"
+            check "$from: key fingerprinted" out_has "FPS=$FP1"
+        else
+            eq "$from, $c: refused" 1 "$RC"
+        fi
+        case "$c" in
+            wrong) check "$from: a bad second line is named" out_has "line 2 is not an SSH public key" ;;
+            html) check "$from: HTTP 200 with a page is named" out_has "line 1 is not an SSH public key" ;;
+            empty) check "$from: an empty answer is named" out_has "no SSH public key found" ;;
+        esac
+        if [[ "$from" == arg ]]; then check "address on the command line: warning" out_has "use --ssh-key-file=<file>"
+        else check "address in a root-only file: no warning" not_out_has WARNING; fi
+    done
+done
+run_case warn-early "stage_prerequisites() { echo STAGE1; exit 1; }; main --no-telemetry --ssh-key=https://keys.example.com/k"
+run_case warn-first "stage_prerequisites() { exit 0; }; main --no-telemetry --ssh-key=https://keys.example.com/k --ssh-key='$K1'"
+check "an address replaced by a later --ssh-key: still a warning" out_has WARNING
+FAKE="$T/warn-early"
+check "the warning comes before any check of Stage 1 can stop the install" test "$(grep -aoE 'WARNING|STAGE1' "$FAKE/out" | head -n 1)" == WARNING
+
+mkdir -p "$T/file-keys"; printf '# keys\n%s\r\n\n%s\n' "$K1 a://b" "$K2" >"$T/file-keys/keys"; chmod 644 "$T/file-keys/keys"
+run_case file-keys "ssh_key_read_file \"\$FAKE/keys\" && ssh_key_load && ssh_key_install"
+eq "file with two public keys others can read accepted" 0 "$RC"
+eq "both keys from the file installed" "$K1 a://b"$'\n'"$K2" "$(cat "$FAKE/root/.ssh/authorized_keys")"
+check "file with public keys: no warning, no download" test ! -e "$FAKE/curl.argv" -a -z "$(grep WARNING "$FAKE/out")"
+mkdir -p "$T/file-sudo"; echo "$K1" >"$T/file-sudo/keys"; chown 1234 "$T/file-sudo/keys"
+run_case file-sudo "SUDO_UID=1234; ssh_key_read_file \"\$FAKE/keys\" && ssh_key_load"
+eq "the sudo user's own file accepted" 0 "$RC"
+
+# $1 = name, $2 = content (none when empty), $3 = expected message, $4 = what to do to the file
+refuse_file() {
+    mkdir -p "$T/$1"
+    (umask 077; printf "$2" >"$T/$1/c4nary")
+    (cd "$T/$1" && eval "${4:-}")
+    run_case "$1" "stage_prerequisites() { echo STAGE1; ssh_key_load || exit 1; exit 0; }
+REPORT_DIR=\"\$FAKE/spool\" REPORT_UNIT_DIR=\"\$FAKE/units\" REPORT_SENDER=\"\$FAKE/send\" REPORT_MARKER=\"\$FAKE/marker\"
+main --ssh-key-file=\"\$FAKE/c4nary\""
+    eq "$1: refused" 1 "$RC"
+    check "$1: says why" out_has "$3"
+    check "$1: neither the path nor the content shown" test -z "$(grep -aE 'c4nary|b0dy' "$FAKE/out")"
+    # The install report uses curl too, so only the address counts.
+    check "$1: nothing downloaded, no content in an argument" test -z "$(cat "$FAKE/curl.argv" "$FAKE/helpers.argv" 2>/dev/null | grep -a b0dy)" -a ! -s "$FAKE/curl.stdin"
+}
+# Refused before anything on the server changes, the install report included.
+untouched() { check "$1: nothing was started" test ! -e "$FAKE/spool" -a ! -e "$FAKE/units" -a ! -e "$FAKE/marker" -a -z "$(grep STAGE1 "$FAKE/out")"; }
+ADDR='https://b0dy.example.com/1\n'
+refuse_file file-empty '' "the file is empty"; untouched file-empty
+refuse_file file-blank ' \n\r\n' "the file is empty"; untouched file-blank
+refuse_file file-missing '' "not a file" 'rm c4nary'; untouched file-missing
+refuse_file file-dir '' "not a file" 'rm c4nary; mkdir c4nary'; untouched file-dir
+refuse_file file-fifo '' "not a file" 'rm c4nary; mkfifo c4nary'; untouched file-fifo
+refuse_file file-link "" "the path must have no links" "echo '$K1' >k; rm c4nary; ln -s k c4nary"; untouched file-link
+refuse_file file-large "$K1" "larger than 64 KB" 'head -c 70000 /dev/zero | tr "\\0" "#" >c4nary'; untouched file-large
+refuse_file file-replaceable "$K1" "change or replace the file" 'chmod 777 .'; untouched file-replaceable
+refuse_file file-foreign-dir "$K1" "change or replace the file" 'chown 1234 .'; untouched file-foreign-dir
+refuse_file file-utf8 "$K1" "larger than 64 KB" 'printf "\n# %s\n" "$(head -c 40000 /dev/zero | tr "\\0" "a" | sed "s/a/\xc4\x85/g")" >>c4nary; echo "$K2" >>c4nary'; untouched file-utf8
+mkdir -p "$T/file-above/a/b"; echo "$K1" >"$T/file-above/a/b/keys"; chmod 777 "$T/file-above/a"
+run_case file-above "ssh_key_read_file \"\$FAKE/a/b/keys\""
+eq "a directory further up that others can write: refused" 1 "$RC"
+mkdir -p "$T/file-sticky"; echo "$K1" >"$T/file-sticky/keys"; chmod 1777 "$T/file-sticky"
+run_case file-sticky "ssh_key_read_file \"\$FAKE/keys\" && ssh_key_load"
+eq "root's file in a sticky directory accepted" 0 "$RC"
+run_case file-swapped "mkfifo \"\$FAKE/pipe\"; timeout() { command timeout -k 1 1 \"\${@:4}\"; }; eval \"\$(declare -f ssh_key_read_file | sed 's/! -f/-d/')\"; _only_root_can_change() { :; }; ssh_key_read_file \"\$FAKE/pipe\""
+eq "a pipe put in the file's place: refused, no hang" 1 "$RC"
+check "a pipe put in the file's place: says why" out_has "the file cannot be read"
+refuse_file file-foreign "$K1" "must belong to root" 'chown 1234 c4nary'; untouched file-foreign
+refuse_file file-group-writes "$K1" "only root may write" 'chmod 620 c4nary'; untouched file-group-writes
+refuse_file file-others-write "$K1" "only root may write" 'chmod 602 c4nary'; untouched file-others-write
+refuse_file file-address-open "$ADDR" "other users can read the address" 'chmod 644 c4nary'; untouched file-address-open
+refuse_file file-garbage '\nb0dy\n' "--ssh-key-file: line 2 is not an SSH public key"
+refuse_file file-http 'http://b0dy.example.com/\n' "takes a public key or an https:// URL"
+refuse_file file-two-urls "$ADDR$ADDR" "on one line"
+
+# The real curl against a real server: it reads the address as it was written.
+if command -v openssl >/dev/null && command -v python3 >/dev/null; then
+    mkdir -p "$T/real"; touch "$T/real/curl_real"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+        -keyout "$T/real/tls.key" -out "$T/real/tls.pem" 2>/dev/null
+    KEY="$K1" python3 - "$T/real" <<'PY' &
+import http.server, os, ssl, sys
+d = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(d + "/path", "w").write(self.path)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write((os.environ["KEY"] + "\n").encode())
+    def log_message(self, *a):
+        pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain(d + "/tls.pem", d + "/tls.key")
+s.socket = c.wrap_socket(s.socket, server_side=True)
+open(d + "/port.new", "w").write(str(s.server_port))
+os.rename(d + "/port.new", d + "/port")
+s.serve_forever()
+PY
+    SERVER=$!
+    for _ in $(seq 100); do [[ -e "$T/real/port" ]] && break; sleep 0.2; done
+    (umask 077; printf 'https://localhost:%s/k?t=c4n"ary\\33&05\n' "$(cat "$T/real/port")" >"$T/real/url")
+    run_case real "export CURL_CA_BUNDLE=\"\$FAKE/tls.pem\"
+$RUN --ssh-key-file=\"\$FAKE/url\""
+    eq "real curl: key downloaded" 0 "$RC"
+    check "real curl: key fingerprinted" out_has "FPS=$FP1"
+    eq "real curl: the server got the address as written" '/k?t=c4n"ary\33&05' "$(cat "$T/real/path")"
+else
+    check "openssl and python3 are needed for the test with the real curl" false
+fi
 
 run_case load-empty "SSH_KEY_ARG='# only a comment'; ssh_key_load"
 eq "no key at all refused" 1 "$RC"
@@ -258,6 +412,16 @@ run_case opt-empty "ADMINBOLT_INSTALL_SOURCE_ONLY=0 main --ssh-key="
 eq "--ssh-key= with no value stops the installer" 1 "$RC"
 check "--ssh-key= with no value: says why" out_has "--ssh-key= needs a public key"
 
+for o in --ssh-key-file= --ssh-key-file; do
+    run_case opt-file-empty "ADMINBOLT_INSTALL_SOURCE_ONLY=0 main $o"
+    eq "$o with no value stops the installer" 1 "$RC"
+    check "$o with no value: says why" out_has "--ssh-key-file= needs the path of a file"
+done
+run_case opt-both "main --ssh-key='$K1' --ssh-key-file=/c4nary"
+eq "both options stop the installer" 1 "$RC"
+check "both options: says why" out_has "cannot be used together"
+run_case opt-both-url "main --ssh-key=https://keys.example.com/k --ssh-key-file=/c4nary"
+check "both options, an address: the warning too" out_has WARNING
 rm -f "$DROP_IN_DIR"/00-a.conf "$DROP_IN_DIR"/50-test.conf "$DROP_IN"
 echo "ssh_key_test: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
