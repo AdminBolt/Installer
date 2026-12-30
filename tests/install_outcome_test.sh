@@ -39,6 +39,16 @@ mkdir -p "$T/bin"
 cat >"$T/bin/bolt-cli" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >>"$FAKE_DIR/bolt-cli.log"
+# TEST_EXIT3: the command that ends with exit status 3 (installed, but not all of it).
+if [[ -n "${TEST_EXIT3:-}" && "$*" == "$TEST_EXIT3" ]]; then
+    # As the panel says it, all pages in one line (ErrorPageService::deployErrorPages).
+    pages=""
+    for code in $(seq 400 428); do
+        pages+="${pages:+; }$code (Request failed with status code 500 and message: {\"error\":\"File system operation failed: EPERM: operation not permitted, rename '/var/www/error-pages/.$code.html.bolt-tmp-66dff60611de' -> '/var/www/error-pages/$code.html'\"})"
+    done
+    printf '%s\n' "MyApache is installed, but not all of its error pages" "These error pages were not written, and the previous ones stay in use: $pages. Correct the cause, then save each page again under Error Pages." >&2
+    exit 3
+fi
 while IFS=$'\t' read -r pattern message; do
     [[ -n "$pattern" && "$*" == *"$pattern"* ]] || continue
     printf '%s\n' "$message" >&2
@@ -72,6 +82,7 @@ chmod +x "$T/bin/"*
 # URL patterns that do not answer. Leaves out, err, bolt-cli.log and vars in
 # the run directory, whose path it prints.
 run_stage3() {
+    export TEST_EXIT3="${TEST_EXIT3:-}"
     local dir; dir=$(mktemp -d "$T/run.XXXX")
     printf '%b' "${1:-}" >"$dir/fail"
     printf '%b' "${2:-}" >"$dir/curl-down"
@@ -85,7 +96,7 @@ run_stage3() {
         ADMINBOLT_INSTALL_SOURCE_ONLY=1 . "$INSTALL_SH"
         set +e
         report_step_start() { :; }
-        report_step_result() { :; }
+        report_step_result() { [[ "$1" != myapache ]] || echo "REPORTED=$*" >>"$dir/reported"; }
         report_fail() { :; }
         print_progress() { :; }
         check_agent_setup_at_end() { :; }
@@ -103,6 +114,7 @@ run_stage3() {
             echo "REPORT_FAILED_OPTIONAL=${REPORT_FAILED_OPTIONAL:-}"
             echo "REPORT_CUTOVER_STEPS=${REPORT_CUTOVER_STEPS:-}"
             echo "CONVERSION=${#CONVERSION_STEPS[@]}"
+            cat "$dir/reported" 2>/dev/null
         } >"$dir/vars"
     )
     echo "$dir"
@@ -130,6 +142,32 @@ out=$(strip <"$d/out")
 has "completes with warnings" "Installation Completed With Warnings" "$out"
 has "lists it as a warning" "WARNING  Redis: redis: failed to start" "$out"
 has "exit status stays 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+
+echo "# MyApache installed without one of its error pages (exit status 3)"
+d=$(TEST_EXIT3='manage-my-apache --action=install' run_stage3)
+out=$(strip <"$d/out")
+has "said at the step" "WARNING: MyApache installed, but not all of it (continuing)" "$out"
+has "listed in the summary" "--- Installed, but not all of it (1) ---" "$out"
+listed=$(sed -n '/^--- Installed, but not all of it/,$p' <<<"$out")
+has "with the first page" "WARNING  MyApache: These error pages were not written, and the previous ones stay in use: 400 (" "$listed"
+has "with the last page and what to do" "'/var/www/error-pages/428.html'\"}). Correct the cause, then save each page again under Error Pages." "$listed"
+hasnt "not as failed" "MyApache failed" "$out"
+hasnt "no failed steps" "Failed steps" "$out"
+has "no failed step is counted" "FAILED=0" "$(cat "$d/vars")"
+has "exit status 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+has "reported as done" "REPORTED=myapache ok" "$(cat "$d/vars")"
+has "completes with warnings" "Installation Completed With Warnings" "$out"
+has "its profile is applied" "manage-my-apache-default-profile --action=install" "$(cat "$d/bolt-cli.log")"
+
+echo "# the same exit status of another step is a failure"
+d=$(TEST_EXIT3='manage-redis --action=install' run_stage3)
+has "failed" "WARNING  Redis: " "$(strip <"$d/out")"
+has "counted" "FAILED=1" "$(cat "$d/vars")"
+
+echo "# a failed MyApache stays a failed step"
+d=$(run_stage3 'manage-my-apache --action=install\tError: no package\n')
+has "failed" "WARNING  MyApache: Error: no package" "$(strip <"$d/out")"
+has "reported as failed" "REPORTED=myapache failed" "$(cat "$d/vars")"
 
 echo "# QA finding 2: a refused trial next to a critical failure"
 d=$(TEST_EMAIL=lukasz.n+ab1379@adminbolt.com run_stage3 'manage-mariadb\tError: Failed to download metadata for repo mariadb\nrequest-trial-license\trefused\n')
