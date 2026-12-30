@@ -62,7 +62,15 @@ for a in "$@"; do url="$a"; done
 while read -r p; do [[ -n "$p" && "$url" == *"$p"* ]] && exit 7; done <"$FAKE_DIR/curl-down"
 exit 0
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/systemctl"
+# systemctl: records its arguments; for php84-php-fpm it fails with the text
+# in $FAKE_DIR/systemctl-fail when that file is not empty.
+cat >"$T/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_DIR/systemctl.log"
+[[ "$*" == *php84-php-fpm* && -s "$FAKE_DIR/systemctl-fail" ]] || exit 0
+cat "$FAKE_DIR/systemctl-fail" >&2
+exit 1
+EOF
 printf "#!/usr/bin/env bash\nexit 0\n" >"$T/bin/bolt-php"
 printf '#!/usr/bin/env bash\nexit 1\n' >"$T/bin/mysqladmin"
 cp "$T/bin/mysqladmin" "$T/bin/mariadb-admin"
@@ -76,7 +84,9 @@ run_stage3() {
     printf '%b' "${1:-}" >"$dir/fail"
     printf '%b' "${2:-}" >"$dir/curl-down"
     printf '%b' "${TEST_RPM_INSTALLED:-}" >"$dir/rpm-installed"
+    printf '%b' "${TEST_FPM_FAIL:-}" >"$dir/systemctl-fail"
     : >"$dir/bolt-cli.log"
+    : >"$dir/systemctl.log"
     # AB-2480: TEST_CPANEL=1 puts cPanel on the fake server.
     [[ "${TEST_CPANEL:-0}" == 1 ]] && : >"$dir/cpanel"
     (
@@ -205,6 +215,38 @@ has "it stays critical" "CRITICAL PHP 8.4: Error: Unable to find a match: php84-
 has "the install is incomplete" "Installation Incomplete" "$out"
 has "exit status 1" "CRITICAL_FAILED=1" "$(cat "$d/vars")"
 hasnt "the profile is not applied to a missing PHP" "manage-php-default-profile" "$(cat "$d/bolt-cli.log")"
+
+# ---------------------------------------------------------------- AB-6325
+fpm_start="enable --now php84-php-fpm"
+echo "# a second run: PHP 8.4 is there from the first one"
+d=$(run_stage3 'manage-php --action=install --php-version=8.4\tPHP 8.4 is already installed.\n')
+out=$(strip <"$d/out")
+has "PHP 8.4 is accepted" "PHP 8.4 completed" "$out"
+hasnt "nothing is critical" "CRITICAL" "$out"
+has "the install completes" "Installation Completed Successfully" "$out"
+has "exit status 0" "CRITICAL_FAILED=0" "$(cat "$d/vars")"
+has "no failed step" "FAILED=0" "$(cat "$d/vars")"
+has "PHP-FPM is enabled and started" "$fpm_start" "$(cat "$d/systemctl.log")"
+has "the default profile is applied" "manage-php-default-profile --php-version=8.4 --action=install" "$(cat "$d/bolt-cli.log")"
+d=$(run_stage3 'manage-php --action=install --php-version=8.4\t\033[37;41mPHP 8.4 is already installed.\033[39;49m\n')
+has "accepted in colour as well" "FAILED=0" "$(cat "$d/vars")"
+
+echo "# a second run: the packages are there, but PHP-FPM does not start"
+d=$(TEST_FPM_FAIL='Job for php84-php-fpm.service failed because the control process exited with error code.\n' run_stage3 'manage-php --action=install --php-version=8.4\tPHP 8.4 is already installed.\n')
+out=$(strip <"$d/out")
+has "systemctl's reason is shown" "Job for php84-php-fpm.service failed because" "$out"
+has "it stays critical and names the service" "CRITICAL PHP 8.4: PHP 8.4 is installed, but its service php84-php-fpm failed to start" "$out"
+has "exit status 1" "CRITICAL_FAILED=1" "$(cat "$d/vars")"
+hasnt "the profile is not applied" "manage-php-default-profile" "$(cat "$d/bolt-cli.log")"
+
+echo "# 'already installed' in any other answer is still a failure"
+for answer in 'PHP 8.3 is already installed.' 'Package php84-8.4.14-1.el9.remi.x86_64 is already installed.' 'Error: PHP 8.4 is already installed. Nothing to do'; do
+    d=$(run_stage3 "manage-php --action=install --php-version=8.4\\t${answer}\\n")
+    has "critical: ${answer}" "CRITICAL PHP 8.4: ${answer}" "$(strip <"$d/out")"
+    hasnt "PHP-FPM is not touched" "$fpm_start" "$(cat "$d/systemctl.log")"
+done
+d=$(run_stage3 'manage-postfix --action=install\tPHP 8.4 is already installed.\n')
+has "only the PHP 8.4 step reads it" "CRITICAL Postfix: PHP 8.4 is already installed." "$(strip <"$d/out")"
 
 echo "# Remi only: another step mentioning a down repository is not deferred"
 d=$(run_stage3 'manage-postfix --action=install\tRemi repository unreachable\n')
