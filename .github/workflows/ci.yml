@@ -30,6 +30,8 @@ jobs:
         run: dnf install -y jq procps-ng
       - name: Skip flags, CloudLinux and pinned versions (AB-2331)
         run: bash tests/skip_and_pin_test.sh
+      - name: No secret in process arguments (AB-3305)
+        run: python3 tests/argv_secret_guard.py
       - name: Contract with bolt-migrate
         run: bash tests/bolt_migrate_contract_test.sh
       - name: MariaDB series (AB-2228)
@@ -56,7 +58,7 @@ jobs:
       - name: SSH key and password login (AB-2106)
         # Root in a throwaway container with sshd's config, as its header asks.
         run: |
-          dnf -y -q install openssh-server >/dev/null
+          dnf -y -q install openssh-server openssl >/dev/null
           ssh-keygen -A
           ADMINBOLT_SSH_KEY_TEST=1 bash tests/ssh_key_test.sh
       - name: Optional components, --without= (AB-2113)

@@ -15,7 +15,7 @@
 #   sudo ./install.sh --email=user@example.com # activate a 24h trial license for this e-mail (confirmation link extends it to 30 days)
 #   sudo ./install.sh --admin-username=random  # first administrator: admin-<6 random characters> instead of "admin" (or a name of your choice)
 #   sudo ./install.sh --mariadb-version=10.11  # MariaDB 10.11 instead of the default 11.4 (10.11 or 11.4)
-#   sudo ./install.sh --without=mail,dns,ftp   # leave optional components out (small servers); the end of the install says how to add them later
+#   sudo ./install.sh --without=mail,dns,ftp   # leave optional components out (mail, dns, ftp, database); the end of the install says how to add them later
 #   sudo ./install.sh --skip-database          # keep the database server already on the box (no MariaDB steps)
 #   sudo ./install.sh --skip-apache            # no Apache steps (the caller sets the web server up)
 #   sudo ./install.sh --source=testing --agent-version=1.30.4-pr230.1.el9 --package=bolt-php=8.4.14-1.el9
@@ -75,6 +75,9 @@ OS_RELEASE_FILE="/etc/os-release"
 readonly EPEL_RELEASE_URL="https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm"
 # AB-2106: --ssh-key= value (a public key, or an https:// URL serving keys); empty = no SSH changes.
 SSH_KEY_ARG=""
+# The option the key came from, for messages; device:inode of its file (--ssh-key-file).
+SSH_KEY_OPT="--ssh-key"
+SSH_KEY_INODE=""
 # Validated key lines and their SHA256 fingerprints, filled in Stage 1.
 SSH_KEYS=""
 SSH_KEY_FPS=""
@@ -152,6 +155,7 @@ LAST_STEP_RESULT=""
 # External repositories that did not answer the Stage 1 probe, by name.
 UNREACHABLE_REPOSITORIES=()
 readonly WEB_INSTALL_ROOT="/usr/local/bolt/web"
+MARIADB_PROFILE_COMMAND="${WEB_INSTALL_ROOT}/app/Console/Commands/ManageMariaDBDefaultProfile.php"
 
 # Colors
 RED='\033[0;31m'
@@ -1142,17 +1146,20 @@ _report_ready() {
     # for a unit that does not exist. AB-2447: a service whose step a cPanel
     # conversion left to the cutover is not expected either; cPanel still
     # serves mail until then.
-    local -a units=(bolt-agent bolt-nginx bolt-php) db_units
+    local -a units=(bolt-agent bolt-nginx bolt-php) db_units=()
     local unit
     if ! _report_in_list mail "$LEFT_OUT_COMPONENTS"; then
         for unit in postfix dovecot; do
             _report_in_list "$unit" "$REPORT_CUTOVER_STEPS" || units+=("$unit")
         done
     fi
-    read -r -a db_units <<<"$DATABASE_UNITS"
+    # With --without=database there is no database server to wait for.
+    _report_in_list database "$LEFT_OUT_COMPONENTS" || read -r -a db_units <<<"$DATABASE_UNITS"
     states=$(_report_bounded systemctl is-active "${units[@]}" "${db_units[@]}" </dev/null 2>/dev/null)
     [[ "$(printf '%s\n' "$states" | head -n "${#units[@]}" | grep -cx active)" -eq "${#units[@]}" ]] || return 1
-    printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
+    if ((${#db_units[@]} > 0)); then
+        printf '%s\n' "$states" | tail -n "+$((${#units[@]} + 1))" | grep -qx active || return 1
+    fi
     code=$(curl -k -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "$REPORT_PANEL_URL" </dev/null 2>/dev/null) || true
     [[ "$code" =~ ^[1-4][0-9][0-9]$ ]]
 }
@@ -1409,6 +1416,10 @@ _home_first_data_file() {
     done
     name=$(_installer_own_path)
     if [[ -n "$name" ]]; then args+=(-path "$(_find_literal "$name")" -prune -o); fi
+    # Nor is the key file this install was given (--ssh-key-file).
+    if [[ -n "$SSH_KEY_INODE" && "${SSH_KEY_INODE%:*}" == "$(stat -Lc %d -- "$dir" 2>/dev/null)" ]]; then
+        args+=(-type f -inum "${SSH_KEY_INODE#*:}" -o)
+    fi
     # -H: a home that is a symlink is followed, inside it nothing is.
     find -H "$dir" -mindepth 1 "${args[@]}" -type f -print -quit 2>/dev/null
     return 0
@@ -1723,6 +1734,13 @@ stage_prerequisites() {
         report_fail check_commands invalid_argument
         exit 1
     fi
+    # Leaving the database out means a server without one: the server that is
+    # here is neither removed nor hidden from the panel.
+    if ((SKIP_DATABASE)) && _report_in_list database "$LEFT_OUT_COMPONENTS"; then
+        print_error "--without=database leaves the database server out, but this server already has one (${DATABASE_SKIP_REASON}). Run the installer without database in --without to keep and use that server."
+        report_fail check_commands invalid_argument
+        exit 1
+    fi
     # A MySQL install dnf cannot run stops here, before any
     # package is installed.
     if [[ "$DATABASE_ENGINE" == mysql* ]]; then
@@ -1770,36 +1788,104 @@ detect_distribution() {
 # locked out of their own server. Other users (hosting accounts) keep their
 # password login, and root login itself stays under the panel's SSH settings.
 
-# Read --ssh-key= into SSH_KEYS / SSH_KEY_FPS. Every non-comment line must be
-# a plain public key: no authorized_keys options (command=, from=, ...).
+# 0 when nobody but root and the user who runs sudo can change or replace $1:
+# it and every directory above it belong to one of them and nobody else may
+# write there (a sticky directory, as /tmp, keeps their files from others).
+# A path with a link in it is refused: who controls the link is not checked.
+_only_root_can_change() {
+    local path owner mode
+    path=$(realpath -s -- "$1" 2>/dev/null) && [[ "$path" == "$(realpath -- "$1" 2>/dev/null)" ]] || return 1
+    while :; do
+        read -r owner mode < <(stat -c '%u %A' -- "$path" 2>/dev/null) || return 1
+        [[ "$owner" == 0 || "$owner" == "$EUID" || "$owner" == "${SUDO_UID:-0}" ]] || return 1
+        [[ "$mode" == ?????-??-* || "$mode" == d*[tT] ]] || return 1
+        [[ "$path" != / ]] || return 0
+        path="${path%/*}"
+        path="${path:-/}"
+    done
+}
+
+# --ssh-key-file=$1: puts what the file holds into SSH_KEY_ARG, as if it came
+# with --ssh-key=, before anything on the server is changed. The file decides
+# who signs in as root, so nobody else may be able to change it, and when it
+# holds an address, which may hold a token, nobody else may be able to read it.
+# No message shows the path or the content.
+ssh_key_read_file() {
+    local LC_ALL=C data inode mode
+    if [[ ! -f "$1" ]]; then
+        print_error "--ssh-key-file: not a file"
+        return 1
+    fi
+    if ! _only_root_can_change "$1"; then
+        print_error "--ssh-key-file: other users may be able to change or replace the file. It and the directories above it must belong to root and only root may write them, and the path must have no links: for example a file in /root with mode 600"
+        return 1
+    fi
+    # Inode, mode and content of the same open file; the "x" keeps an empty
+    # content apart from a failed read. The time limit is for a pipe put in
+    # the file's place after the checks above.
+    if ! data=$(timeout -k 1 10 bash -c 'exec <"$1" && stat -Lc "%d:%i %A" /dev/stdin && head -c 65537 && echo x' _ "$1" 2>/dev/null) || [[ "${data%%$'\n'*}" != *" -"* ]]; then
+        print_error "--ssh-key-file: the file cannot be read"
+        return 1
+    fi
+    read -r inode mode <<<"${data%%$'\n'*}"
+    data="${data#*$'\n'}"
+    data="${data%x}"
+    if ((${#data} > 65536)); then
+        print_error "--ssh-key-file: the file is larger than 64 KB"
+        return 1
+    fi
+    if [[ -z "${data//[[:space:]]/}" ]]; then
+        print_error "--ssh-key-file: the file is empty"
+        return 1
+    fi
+    if [[ "$data" =~ ^[[:space:]]*[A-Za-z][A-Za-z0-9+.-]*:// && "$mode" != ????------* ]]; then
+        print_error "--ssh-key-file: other users can read the address in the file (chmod 600)"
+        return 1
+    fi
+    SSH_KEY_ARG="$data"
+    SSH_KEY_INODE="$inode"
+    SSH_KEY_OPT="--ssh-key-file"
+}
+
+# Read SSH_KEY_ARG into SSH_KEYS / SSH_KEY_FPS. Every non-comment line must be
+# a plain public key: no authorized_keys options (command=, from=, ...). An
+# https:// address may hold a token (AB-3305): curl gets it on stdin, and no
+# message shows the address or anything that was given or downloaded.
 ssh_key_load() {
-    local raw line tmp fp keys="" fps=""
+    local raw="$SSH_KEY_ARG" url esc line tmp fp rc=0 n=0 keys="" fps=""
     local key_re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+=*( [^[:cntrl:]]*)?$'
     if ! command -v ssh-keygen >/dev/null 2>&1; then
         print_error "ssh-keygen not found; cannot check --ssh-key"
         return 1
     fi
-    if [[ "$SSH_KEY_ARG" == https://* ]]; then
-        if ! raw=$(curl -fsSL --proto =https --proto-redir =https --max-time 30 "$SSH_KEY_ARG"); then
-            print_error "Could not download the SSH key from ${SSH_KEY_ARG}"
+    url="${raw#"${raw%%[![:space:]]*}"}"
+    url="${url%"${url##*[![:space:]]}"}"
+    if [[ "$url" == https://* ]]; then
+        if [[ "$url" == *[[:space:][:cntrl:]]* ]]; then
+            print_error "${SSH_KEY_OPT}: an https:// URL must be the only thing given, on one line and without spaces"
             return 1
         fi
-    elif [[ "$SSH_KEY_ARG" == *://* ]]; then
-        print_error "--ssh-key takes a public key or an https:// URL"
+        esc="${url//\\/\\\\}"
+        esc="${esc//\"/\\\"}"
+        raw=$(printf 'url = "%s"\n' "$esc" | curl -fsL --proto =https --proto-redir =https --max-time 30 -K - 2>/dev/null) || rc=$?
+        if ((rc)); then
+            print_error "Could not download the SSH key from the https:// URL given with ${SSH_KEY_OPT} (curl exit code ${rc})"
+            return 1
+        fi
+    elif [[ "$url" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then
+        print_error "${SSH_KEY_OPT} takes a public key or an https:// URL"
         return 1
-    else
-        raw="$SSH_KEY_ARG"
     fi
     tmp=$(mktemp)
     while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
         line="${line%$'\r'}"
         line="${line#"${line%%[![:space:]]*}"}"
         line="${line%"${line##*[![:space:]]}"}"
         [[ -z "$line" || "$line" == \#* ]] && continue
-        printf '%s\n' "$line" >"$tmp"
-        if [[ ! "$line" =~ $key_re ]] || ! fp=$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null | awk '{print $2}') || [[ -z "$fp" ]]; then
+        if [[ ! "$line" =~ $key_re ]] || ! printf '%s\n' "$line" >"$tmp" || ! fp=$(ssh-keygen -l -E sha256 -f "$tmp" 2>/dev/null | awk '{print $2}') || [[ -z "$fp" ]]; then
             rm -f "$tmp"
-            print_error "--ssh-key: not an SSH public key: ${line:0:60} (put the whole key in quotes: --ssh-key=\"ssh-ed25519 AAAA... comment\")"
+            print_error "${SSH_KEY_OPT}: line ${n} is not an SSH public key (one key per line, the whole key: ssh-ed25519 AAAA... comment; with --ssh-key= in quotes)"
             return 1
         fi
         keys+="${line}"$'\n'
@@ -1807,7 +1893,7 @@ ssh_key_load() {
     done <<<"$raw"
     rm -f "$tmp"
     if [[ -z "$keys" ]]; then
-        print_error "--ssh-key: no SSH public key found"
+        print_error "${SSH_KEY_OPT}: no SSH public key found"
         return 1
     fi
     SSH_KEYS="$keys"
@@ -2210,7 +2296,7 @@ install_packages() {
 # prints the skipped commands themselves: run in that order, they add the
 # component later.
 # ---------------------------------------------------------------------------
-readonly OPTIONAL_COMPONENTS="mail dns ftp"
+readonly OPTIONAL_COMPONENTS="mail dns ftp database"
 
 # Stage 3 step ids of an optional component.
 component_steps() {
@@ -2218,6 +2304,7 @@ component_steps() {
         mail) echo "postfix dovecot rspamd mlmmj postfix_profiles dovecot_profiles rspamd_profiles rspamd_restart system_email app_roundcube" ;;
         dns) echo "powerdns" ;;
         ftp) echo "vsftpd vsftpd_profile" ;;
+        database) echo "mariadb app_phpmyadmin mariadb_profile" ;;
     esac
 }
 
@@ -2227,6 +2314,7 @@ component_description() {
         mail) echo "mail: Postfix, Dovecot, Rspamd (spam filter), MLMMJ (mailing lists), Roundcube webmail and the system e-mail account - no mailboxes or webmail, and the panel's own e-mail (alerts, password resets) is not sent" ;;
         dns) echo "dns: PowerDNS - the server answers no DNS queries, so domains need DNS hosted elsewhere" ;;
         ftp) echo "ftp: vsftpd - no FTP accounts; files can still be managed in the panel's file manager" ;;
+        database) echo "database: MariaDB and phpMyAdmin - no MariaDB or MySQL databases, so WordPress and the other applications that need one cannot be installed; the panel keeps its own data elsewhere, and PostgreSQL can still be added in the panel" ;;
     esac
 }
 
@@ -3067,6 +3155,14 @@ stage_install_base_packages() {
 }
 
 # ---------- Stage 3: Execute bolt-cli / Install services ----------
+# The panel's MySQL settings outlive a removed database server. reapply keeps
+# them, the data folder included, and applies the Default profile only when
+# there are none; install puts the Default profile over them. A panel from
+# before reapply (--panel-version) knows install only.
+mariadb_profile_action() {
+    if grep -qs reapply "$MARIADB_PROFILE_COMMAND"; then echo reapply; else echo install; fi
+}
+
 stage_configuration() {
     print_info "Stage 3: Executing bolt-cli / post-install actions"
     run_or_fail "bolt-cli connect-bolt-agent-with-panel" "Connect bolt-agent to panel" agent_panel_connect
@@ -3148,7 +3244,7 @@ stage_configuration() {
     if ((SKIP_DATABASE)); then
         print_info "MariaDB profile skipped (${DATABASE_SKIP_REASON}): the database server's configuration is left as it is"
     else
-        run_or_warn "bolt-cli manage-mariadb-default-profile --action=install" "MariaDB profile" mariadb_profile
+        run_or_warn "bolt-cli manage-mariadb-default-profile --action=$(mariadb_profile_action)" "MariaDB profile" mariadb_profile
     fi
     if ((SKIP_APACHE)); then
         print_info "MyApache profile skipped (--skip-apache)"
@@ -3298,6 +3394,7 @@ stage_configuration_mariadb() {
     # server) does not get here since AB-2331: database_skip_decide skips the
     # database steps there.
     MARIADB_SERIES=$(mariadb_series_to_install "$MARIADB_SERIES")
+    skip_left_out_step mariadb MariaDB "bolt-cli manage-mariadb --action=install${MARIADB_SERIES:+ --series=${MARIADB_SERIES}}" && return 0
     if [[ -n "$MARIADB_SERIES" ]]; then
         # QA F1: a panel that predates the --series option (an older channel
         # head, a pinned older version) refused the flag and the box was left
@@ -3914,11 +4011,11 @@ database_skip_decide() {
         fi
         # Nothing of it is left but the marker and, after a kill during the
         # package install, the first start's settings: no server reads them
-        # any more.
-        rm -f "$MYSQL_ROOT_OPEN_MARKER"
+        # any more. The marker explains the settings, so both go together.
         # Not while a package install runs: another installer run may have
-        # just written them for its own first start.
+        # just written them for its own first start. The next run clears both.
         if ! pgrep -x dnf >/dev/null 2>&1; then
+            rm -f "$MYSQL_ROOT_OPEN_MARKER"
             rm -f "$MYSQL_FIRST_START_CNF"
             rm -rf "$MYSQL_FIRST_START_DIR"
         fi
@@ -4056,7 +4153,7 @@ agent_db_credentials_from_my_cnf() {
 
 # ---------- Main ----------
 print_usage() {
-    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL>] [--admin-username=<name|random>] [--force-existing-server]"
+    echo "Usage: sudo $0 [--help] [--version=<PANEL_VERSION>] [--agent-version=<version-release>] [--package=<bolt-name>=<version-release> ...] [--source=<stable|staging|testing>] [--email=<address>] [--mariadb-version=<10.11|11.4>] [--database=<mariadb|mysql8.0|mysql8.4>] [--without=<mail,dns,ftp,database>] [--skip-database] [--skip-apache] [--cpanel-conversion] [--channel=<name>] [--no-telemetry] [--ssh-key=<public key|https URL> | --ssh-key-file=<file>] [--admin-username=<name|random>] [--force-existing-server]"
     echo "AlmaLinux 9 / Rocky Linux 9 / CloudLinux 9. Stages: 1=ready check, 2=(2.1 settings, 2.2 prereq packages, 2.3 bolt packages), 3=post-install."
     echo "If --version is not provided, latest bolt-panel from repo is installed."
     echo "If --source is not provided, the bolt-repo RPM from adminbolt is used (default). Otherwise the repos point at that channel: stable is production (the same packages as the default), staging and testing are the pre-release channels (PR builds: testing)."
@@ -4079,6 +4176,7 @@ print_usage() {
     echo "The installer reports its progress and result (no hostnames, e-mail addresses or passwords) to AdminBolt; --no-telemetry (or ADMINBOLT_NO_TELEMETRY=1) turns this off for the installer and the panel."
     echo "If --admin-username is not provided, the first panel administrator is named admin. --admin-username=random names it admin- plus 6 random characters; any other value is used as the name (3-32 characters: lowercase letters, numbers, dots, dashes or underscores, starting with a letter; not a reserved system name, a hosting account or an existing Linux user). The setup wizard can still rename it."
     echo "If --ssh-key is provided (a public key, or an https:// URL serving keys), the key is added to root's authorized_keys; SSH password login for root is turned off at the end only after a root sign-in with that key is seen (at a terminal the installer waits up to 10 minutes for one), otherwise it stays on."
+    echo "--ssh-key-file=<file> reads the public key or the https:// URL from a file instead. Use it for a URL that holds a token: the command line can be read by every user of the server while the installer runs. The file must belong to root, with mode 600."
 }
 
 # email_valid <address>: true when the panel's trial request takes the address
@@ -4106,9 +4204,13 @@ email_valid() {
 
 main() {
     local AGENT_VERSION_GIVEN=0
+    # AB-4554: the first argument the loop does not know, refused below once
+    # the other checks have had their say. PREVIOUS_ARG: the argument before.
+    local UNKNOWN_ARG="" UNKNOWN_GIVEN=0 PREVIOUS_ARG=""
     # AB-2785: --email given at all, so an empty value is refused instead of
     # installing without the trial that was asked for.
     local EMAIL_GIVEN=0
+    local ssh_key_file="" ssh_key_shown=0
     for arg in "$@"; do
         case "$arg" in
             -h|--help)
@@ -4194,14 +4296,53 @@ main() {
                 ;;
             --ssh-key=*)
                 SSH_KEY_ARG="${arg#--ssh-key=}"
+                if [[ "$SSH_KEY_ARG" == *://* ]]; then ssh_key_shown=1; fi
                 if [[ -z "$SSH_KEY_ARG" ]]; then
                     print_error "--ssh-key= needs a public key or an https:// URL"
                     print_usage
                     exit 1
                 fi
                 ;;
+            --ssh-key-file=* | --ssh-key-file)
+                # "--ssh-key-file /root/key" would otherwise install without
+                # the key and without a word.
+                ssh_key_file="${arg#--ssh-key-file}"
+                ssh_key_file="${ssh_key_file#=}"
+                if [[ -z "$ssh_key_file" ]]; then
+                    print_error "--ssh-key-file= needs the path of a file with a public key or an https:// URL"
+                    print_usage
+                    exit 1
+                fi
+                ;;
+            --auto-upgrade=*|--show-percentages)
+                # Without effect, but passed on every run by bolt-migrate and
+                # get.adminbolt.com (tests/bolt_migrate_contract_test.sh). An
+                # option that is dropped one day goes here as well, so the
+                # callers that still pass it keep working.
+                ;;
+            *)
+                # AB-4554: "--ssh-key <key>" or "--databse=mysql8.0" would
+                # otherwise install without what was asked for, without a word.
+                # Only the name after "--channel <name>" is let through: a
+                # wrong --channel warns and never stops the install.
+                if ((!UNKNOWN_GIVEN)) && [[ "$PREVIOUS_ARG" != --channel || "$arg" == -* ]]; then
+                    UNKNOWN_ARG="$arg"
+                    UNKNOWN_GIVEN=1
+                fi
+                ;;
         esac
+        PREVIOUS_ARG="$arg"
     done
+    if ((ssh_key_shown)); then
+        echo -e "${YELLOW}WARNING:${NC} Other users of this server can read the address given with --ssh-key in the process list. If it holds a token, put it into a file only root can read and use --ssh-key-file=<file>."
+    fi
+    if [[ -n "$ssh_key_file" ]]; then
+        if [[ -n "$SSH_KEY_ARG" ]]; then
+            print_error "--ssh-key and --ssh-key-file cannot be used together"
+            exit 1
+        fi
+        ssh_key_read_file "$ssh_key_file" || exit 1
+    fi
 
     # Install report: ID, start event, signal traps and the one EXIT trap.
     report_init
@@ -4260,6 +4401,15 @@ main() {
         exit 1
     fi
 
+    # Without a database server there is no engine, series or server to choose.
+    if _report_in_list database "$LEFT_OUT_COMPONENTS" \
+        && { ((DATABASE_GIVEN)) || ((SKIP_DATABASE)) || [[ -n "$MARIADB_SERIES" ]]; }; then
+        printf '%bERROR:%b --without=database installs no database server; it cannot be combined with --database, --mariadb-version or --skip-database\n' "$RED" "$NC" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
+    fi
+
     # The address is checked with email_valid (the panel's own rule for the
     # trial request, AB-2785) before anything is installed, so the install
     # never runs to its end only for the trial to be refused. It still only
@@ -4304,6 +4454,17 @@ main() {
             report_fail parse_arguments invalid_argument
             exit 1
         fi
+    fi
+
+    # Last, so "--email a@b.c" is still answered by the --email check. Only
+    # the name is shown: the value of a mistyped option can be an address
+    # with a token.
+    if ((UNKNOWN_GIVEN)); then
+        printf '%bERROR:%b Unknown option "%s" (a value goes in the same argument, after "=", for example --source=staging)\n' \
+            "$RED" "$NC" "$(shown_arg "${UNKNOWN_ARG%%=*}")" >&2
+        print_usage
+        report_fail parse_arguments invalid_argument
+        exit 1
     fi
 
     # bolt-agent's %post (Stage 2) starts the box with a self-signed

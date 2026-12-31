@@ -742,8 +742,8 @@ child badsource 'main --channel=web-installer --source=nope'
 eq "invalid --source: invalid_argument, channel kept" "invalid_argument web-installer" "$(field "$(event install_finished)" .reason) $(field "$(event install_started)" .channel)"
 child help 'main --help'
 check "--help: nothing reported" test ! -e "$CHILD_DIR/spool"
-child unknownflag 'main --whatever=1 --source=nope'
-eq "unknown flags still ignored" invalid_argument "$(field "$(event install_finished)" .reason)"
+child unknownflag 'main --whatever=1'
+eq "unknown option (AB-4554): invalid_argument" invalid_argument "$(field "$(event install_finished)" .reason)"
 echo test >"$T/marker-other"
 child othermarker "REPORT_MARKER=$T/marker-other; main --source=nope"
 check "an exit before this run creates the marker leaves another run's marker alone" test -e "$T/marker-other"

@@ -50,7 +50,7 @@ sudo ./install.sh --mariadb-version=10.11
 | `sudo ./install.sh --source=<stable\|staging\|testing>` | Install from a specific repository source (`stable` is production, the same packages as the default) |
 | `sudo ./install.sh --mariadb-version=<10.11\|11.4>` | MariaDB series to install: `11.4` (default, supported until 2029-05) or `10.11` (supported until 2028-02). A server that already has a database server keeps it as it is (see below) |
 | `sudo ./install.sh --database=<mariadb\|mysql8.0\|mysql8.4>` | Database engine of a new server. `mariadb` is the default. `mysql8.0` installs `mysql-server` from AppStream, `mysql8.4` the `mysql:8.4` module stream; root gets a random password in `/root/.my.cnf`, the panel is pointed at the server and no MariaDB step runs. Refused with `--skip-database`, with `--mariadb-version` and on a server that already has a database server |
-| `sudo ./install.sh --without=<mail,dns,ftp>` | Leave optional components out, for servers with little memory (see [Optional components](#optional-components)) |
+| `sudo ./install.sh --without=<mail,dns,ftp,database>` | Leave optional components out, for servers with little memory (see [Optional components](#optional-components)) |
 | `sudo ./install.sh --skip-database` | Run no database step: no MariaDB package, series, root password reset or MariaDB profile. The panel uses the database server already on this server (see below) |
 | `sudo ./install.sh --skip-apache` | Run no Apache step (`manage-my-apache` and the default Apache profile); the web server is then set up by whoever runs the installer |
 | `sudo ./install.sh --cpanel-conversion` | Passed by bolt-migrate when it converts a live cPanel server in place: the mail and DNS steps that cPanel's packages still own are left to the conversion instead of failing the install (see [How the install ends](#how-the-install-ends)) |
@@ -61,6 +61,7 @@ sudo ./install.sh --mariadb-version=10.11
 | `sudo ./install.sh --no-telemetry` | Do not send the install report (same as `ADMINBOLT_NO_TELEMETRY=1`) |
 | `sudo ./install.sh --admin-username=<name\|random>` | Name the first panel administrator (default `admin`; `random` = `admin-` plus 6 random characters) |
 | `sudo ./install.sh --ssh-key="<public key>"` | Add an SSH key for root and turn SSH password login for root off once a sign-in with that key is seen (also `--ssh-key=https://...` for a URL that serves keys) |
+| `sudo ./install.sh --ssh-key-file=<file>` | The same, with the public key or the `https://` URL read from a file (for a URL that holds a token) |
 | `sudo ./install.sh --help` | Show usage information |
 
 ### Existing database server
@@ -86,6 +87,10 @@ sudo ./install.sh --source=testing --agent-version=1.30.4-pr230.1.el9 --package=
 ### SSH key and password login
 
 `--ssh-key` takes one public key (`ssh-ed25519 AAAA... comment`) or an `https://` URL that returns one key per line.
+`--ssh-key-file` reads the same from a file: public keys, one per line, or one `https://` URL and nothing else.
+Use the file for a URL that holds a token. Every user of the server can read the command line while the installer runs, and sudo writes it to its log. `--ssh-key=https://...` still works and prints a warning.
+The file and the directories above it must belong to root (or to the user who runs sudo) and nobody else may be able to write there. The path must have no links, and a file with a URL must be readable by its owner only. A file in `/root` with mode 600 is right in every case. Otherwise the installer stops before it changes anything. Messages show neither the URL nor what it returned.
+Installers before AdminBolt 1.9.11 ignore options they do not know: check that `./install.sh --help` lists `--ssh-key-file` when you use a saved copy.
 The key is checked before anything is installed and added to `/root/.ssh/authorized_keys`; keys already there stay.
 
 At the end of the install, SSH password login for root is turned off only when all of these hold (other users, such as hosting accounts, keep theirs):
@@ -136,6 +141,7 @@ Everything is installed by default. On a server with little memory, `--without=`
 | `mail` | Postfix, Dovecot, Rspamd, MLMMJ, Roundcube webmail, the system e-mail account and their profiles | Mailboxes, webmail, mailing lists, and the panel's own e-mail (alerts, password resets), which goes through the server's mail service. The spam filter is part of mail: Postfix refuses mail on its submission ports while Rspamd is missing, so it cannot be left out alone. |
 | `dns` | PowerDNS | The server answers no DNS queries; domains need their DNS hosted elsewhere. The DNS record template is still set up, for when PowerDNS is installed later. |
 | `ftp` | vsftpd and its profile | FTP accounts. Files can still be managed in the panel's file manager. |
+| `database` | MariaDB, its profile and phpMyAdmin | MariaDB and MySQL databases, remote MySQL, and WordPress and the other applications that need such a database. The panel keeps its own data in SQLite and does not need it. PostgreSQL can still be added in the panel, and Adminer stays for it. Refused on a server that already has a database server, and together with `--database`, `--mariadb-version` or `--skip-database`. |
 
 ```bash
 sudo ./install.sh --without=mail,dns,ftp
@@ -148,10 +154,13 @@ The panel shows every left-out service as not installed on Health > Services. In
 - `mail`: `bolt-cli manage-postfix --action=install`, `bolt-cli manage-dovecot --action=install`, `bolt-cli manage-rspamd --action=install`, `bolt-cli manage-mlmmj --action=install`, `bolt-php /usr/local/bolt/web/artisan bolt:manage-app --action=install --app-name=roundcube`, `bolt-cli manage-postfix-profiles --action=install`, `bolt-cli manage-dovecot-profiles --action=install`, `bolt-cli manage-rspamd-profiles --action=install`, `bolt-cli manage-system-email-account --action=install`, `systemctl restart rspamd`
 - `dns`: `bolt-cli manage-powerdns --action=install`
 - `ftp`: `bolt-cli manage-vsftpd --action=install`, `bolt-cli manage-vsftpd-profiles --action=install`
+- `database`: `bolt-cli manage-mariadb --action=install --series=11.4`, `bolt-php /usr/local/bolt/web/artisan bolt:manage-app --action=install --app-name=phpmyadmin`, `bolt-cli manage-mariadb-default-profile --action=reapply`
 
-The panel reads `BOLT_INSTALL_WITHOUT` together with what is installed now, so a component counts as left out only until it is installed: Health raises no warning for its services and lists them on Health > Services, in grey, as not installed by choice; the client screens and Client API routes of the component (and its entries on the Feature List) are withheld, and the API answers `This feature is not installed on this server`; creating a mailbox or an FTP account is refused before anything is stored; new domains get no mail records (MX, SPF, DMARC, DKIM, mail service records, `mail`, `webmail`, `autoconfig`, `autodiscover`) while mail is left out, and no `ftp` name while FTP is. Once the commands above have run, all of it comes back on its own; the key needs no editing. Domains created in the meantime get their mail records when the DNS template is applied again in the panel. A hostname change still ends with a warning for the mail steps, and the firewall still opens the mail, DNS and FTP ports, with nothing listening on them.
+`--action=reapply` applies the MySQL settings the panel has stored, and the Default profile when there are none; with a panel version from before it, the installer runs and prints `--action=install`.
 
-PHP 8.4, Apache, MariaDB, Redis, nftables and SSH are always installed: the panel and the hosting accounts need them. So is Fail2Ban, which protects SSH and the panel login. Antivirus (ImunifyAV, Imunify360, cPGuard) is never installed by the installer; it is a module added in the panel. Backup and the AI agent are not optional either, because leaving them out would save no memory: restic and rclone are two programs that run only while a backup runs, and the AI agent is part of the panel itself, with no service of its own on the server.
+The panel reads `BOLT_INSTALL_WITHOUT` together with what is installed now, so a component counts as left out only until it is installed: Health raises no warning for its services and lists them on Health > Services, in grey, as not installed by choice; the client screens and Client API routes of the component (and its entries on the Feature List) are withheld, and the API answers `This feature is not installed on this server`; creating a mailbox, an FTP account or a MariaDB database is refused before anything is stored; new domains get no mail records (MX, SPF, DMARC, DKIM, mail service records, `mail`, `webmail`, `autoconfig`, `autodiscover`) while mail is left out, and no `ftp` name while FTP is. Once the commands above have run, all of it comes back on its own; the key needs no editing. Domains created in the meantime get their mail records when the DNS template is applied again in the panel. A hostname change still ends with a warning for the mail steps, and the firewall still opens the mail, DNS and FTP ports, with nothing listening on them.
+
+PHP 8.4, Apache, Redis, nftables and SSH are always installed: the panel and the hosting accounts need them. So is Fail2Ban, which protects SSH and the panel login. Antivirus (ImunifyAV, Imunify360, cPGuard) is never installed by the installer; it is a module added in the panel. Backup and the AI agent are not optional either, because leaving them out would save no memory: restic and rclone are two programs that run only while a backup runs, and the AI agent is part of the panel itself, with no service of its own on the server.
 
 ## Servers already in use
 

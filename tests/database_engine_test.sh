@@ -343,13 +343,23 @@ run
 has "marker and first start settings, nothing else: the run goes on" "DECIDED skip=0" "$(out)"
 [[ ! -e "$D/first-start.cnf" && ! -e "$D/first-start" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings, nothing else: all of it is removed" || nok "marker and first start settings, nothing else: all of it is removed"
 # ...but not while dnf runs: another installer run may have just written them.
+# The marker explains the settings, so both stay; the next run, with no dnf,
+# removes both.
 child decidednf "report_fail() { echo \"FAIL \$*\"; }
 pgrep() { [[ \"\$*\" == *dnf* ]]; }
 database_skip_decide
-echo \"DECIDED skip=\$SKIP_DATABASE\""
-touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"
+echo \"DECIDED skip=\$SKIP_DATABASE\"
+[[ -e \"\$MYSQL_FIRST_START_CNF\" && -e \"\$MYSQL_FIRST_START_DIR\" && -e \"\$MYSQL_ROOT_OPEN_MARKER\" ]] && echo KEPT_TOGETHER
+unset -f pgrep
+pgrep() { return 1; }
+DATABASE_SKIP_DECIDED=0
+database_skip_decide
+[[ ! -e \"\$MYSQL_FIRST_START_CNF\" && ! -e \"\$MYSQL_FIRST_START_DIR\" && ! -e \"\$MYSQL_ROOT_OPEN_MARKER\" ]] && echo REMOVED_TOGETHER"
+touch "$D/root-open-marker"; : >"$D/fake/rpm"; printf '[mysqld]\nskip-networking\n' >"$D/first-start.cnf"; mkdir -p "$D/first-start"
 run
-[[ -e "$D/first-start.cnf" && ! -e "$D/root-open-marker" ]] && ok "marker and first start settings while dnf runs: the settings stay" || nok "marker and first start settings while dnf runs: the settings stay"
+has "marker and first start settings while dnf runs: the run goes on" "DECIDED skip=0" "$(out)"
+has "marker and first start settings while dnf runs: the marker and the settings stay together" "KEPT_TOGETHER" "$(out)"
+has "marker and first start settings left while dnf ran: the next run without dnf removes all of it" "REMOVED_TOGETHER" "$(out)"
 
 # A kill no trap sees, while mysqld waits to answer: the marker stays, and
 # mysqld was only started, never enabled.
