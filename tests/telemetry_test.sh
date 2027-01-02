@@ -552,6 +552,70 @@ fin=$(event install_finished)
 eq "bolt-repo package install fails: repo_setup package_install_failed, rpm exit code kept" "failed repo_setup package_install_failed 3 3" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason) $(field "$fin" .exit_code) $CHILD_RC"
 check "bolt-repo package install fails: script stops there as before" bash -c '! grep -q NOT-REACHED "$1"' _ "$CHILD_DIR/out"
 
+# AB-8205: root installs the downloaded bolt-repo package, so it goes into a
+# new folder under /tmp that only root can enter, and that is gone after every
+# end of the step. The fakes note the file curl writes and the one dnf gets;
+# curl also gets the report's requests, which are not noted.
+# $1 name, $2 extra setup (may replace a fake), $3 what runs after the step.
+repo_child() {
+    child "$1" '
+curl() {
+    local prev="" a
+    for a in "$@"; do
+        if [[ "$prev" == -o && "$a" == *.rpm ]]; then
+            echo "$a" >"$FAKE_DIR/downloaded"
+            stat -c %a "$(dirname "$a")" >"$FAKE_DIR/folder_mode"
+        fi
+        prev="$a"
+    done
+}
+dnf() { echo "${*: -1}" >"$FAKE_DIR/installed"; }
+yum() { return 1; }
+rpm() { [[ "$1" == -ivh ]] && return 3; command rpm "$@"; }
+report_init
+report_stage_begin packages
+report_step_start repo_setup
+'"$2"'
+install_repo_rhel 9
+echo AFTER-REPO
+'"${3:-}"
+    REPO_RPM=$(cat "$CHILD_DIR/fake/downloaded" 2>/dev/null)
+}
+repo_folder_gone() { [[ "$REPO_RPM" == /tmp/bolt-repo-*/* && ! -e "$(dirname "$REPO_RPM")" ]]; }
+
+repo_child repo_private '' 'exit 0'
+first_rpm="$REPO_RPM"
+check "bolt-repo package: downloaded into a folder with a random name" grep -Eqx '/tmp/bolt-repo-[A-Za-z0-9]{10}/bolt-repo-9\.rpm' "$CHILD_DIR/fake/downloaded"
+eq "bolt-repo package: only its owner can enter the folder" 700 "$(cat "$CHILD_DIR/fake/folder_mode")"
+eq "bolt-repo package: dnf installs the downloaded file" "$REPO_RPM" "$(cat "$CHILD_DIR/fake/installed")"
+check "bolt-repo package: the install goes on" grep -q AFTER-REPO "$CHILD_DIR/out"
+check "bolt-repo package installed: folder removed" repo_folder_gone
+repo_child repo_private2 '' 'exit 0'
+check "bolt-repo package: another run uses another folder" test -n "$REPO_RPM" -a "$REPO_RPM" != "$first_rpm"
+
+repo_child repo_private_dl 'eval "fake_$(declare -f curl)"; curl() { fake_curl "$@"; return 7; }'
+eq "bolt-repo download fails: exit code 1" 1 "$CHILD_RC"
+check "bolt-repo download fails: folder removed" repo_folder_gone
+
+repo_child repo_private_pkg 'dnf() { return 1; }'
+eq "bolt-repo package install fails: rpm exit code kept" 3 "$CHILD_RC"
+check "bolt-repo package install fails: folder removed" repo_folder_gone
+
+for sig in TERM HUP INT; do
+    repo_child "repo_private_$sig" 'dnf() { kill -s '"$sig"' $$; return 130; }
+yum() { return 130; }
+rpm() { [[ "$1" == -ivh ]] && return 130; command rpm "$@"; }'
+    check "stopped by $sig during the bolt-repo install: the install does not go on" bash -c '! grep -q AFTER-REPO "$1"' _ "$CHILD_DIR/out"
+    check "stopped by $sig during the bolt-repo install: folder removed" repo_folder_gone
+done
+
+repo_child repo_private_mktemp 'mktemp() { [[ "$1" == -d ]] && return 1; command mktemp "$@"; }'
+fin=$(event install_finished)
+eq "no folder in /tmp: stops at repo_setup, exit 1" "failed repo_setup required_step_failed 1" "$(field "$fin" .result) $(field "$fin" .failed_step) $(field "$fin" .reason) $CHILD_RC"
+check "no folder in /tmp: nothing is downloaded" test ! -e "$CHILD_DIR/fake/downloaded"
+check "no folder in /tmp: the message says what to check" grep -q 'Check that /tmp is writable and has free space' "$CHILD_DIR/out"
+check "no folder in /tmp: the summary names the step" grep -q 'Bolt repository: no temporary folder could be created in /tmp' "$CHILD_DIR/out"
+
 child sete '
 report_init
 report_stage_begin packages

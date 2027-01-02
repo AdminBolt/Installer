@@ -112,6 +112,9 @@ SUMMARY_PRINTED=0
 # The step that stopped the install, "<step>: <reason>" (run_or_fail,
 # install_packages); listed first in that summary.
 STOPPED_STEP=""
+# The folder the bolt-repo package is downloaded into (install_repo_rhel);
+# the EXIT trap removes it when the install stops before that step is done.
+BOLT_REPO_TMP_DIR=""
 # AB-472: steps that wait for an external package repository the server
 # cannot reach. The install does not fail on them: the panel installs them
 # on its own once the repository answers (post-install setup on the
@@ -850,8 +853,9 @@ _report_finish() {
 }
 
 # The only EXIT trap: removes the install marker (when this run created it)
-# and reports the result. Its own failures are ignored, a closed output pipe
-# cannot kill it, and the exit code of the script stays what it was.
+# and a repository package still in /tmp, and reports the result. Its own
+# failures are ignored, a closed output pipe cannot kill it, and the exit code
+# of the script stays what it was.
 report_on_exit() {
     local rc=$?
     trap '' PIPE INT TERM HUP
@@ -862,6 +866,7 @@ report_on_exit() {
     mysql_engine_leave_first_start 2>&1
     mysql_engine_drop_unused_marker 2>&1
     if ((INSTALL_MARKER_CREATED)); then rm -f "$REPORT_MARKER"; fi
+    [[ -z "$BOLT_REPO_TMP_DIR" ]] || rm -rf "$BOLT_REPO_TMP_DIR"
     # A failed install with --force-existing-server: the backup path again,
     # since the install never reaches the summary that names it.
     if ((rc != 0)) && [[ -n "$PREINSTALL_BACKUP_DIR" ]]; then
@@ -2218,14 +2223,23 @@ install_repo_rhel() {
         return 0
     fi
     local rpm_url="${REPO_BASE_URL}/rhel/${el_version}/noarch/Packages/b/${REPO_PACKAGE}.el${el_version}.noarch.rpm"
-    local temp_rpm="/tmp/bolt-repo-${el_version}.rpm"
+    # root installs this package, so it is downloaded into a new folder only
+    # root can enter: any user of the server can take a fixed name in /tmp first.
+    if ! BOLT_REPO_TMP_DIR=$(mktemp -d /tmp/bolt-repo-XXXXXXXXXX); then
+        print_error "Failed to create a temporary folder in /tmp. Check that /tmp is writable and has free space, then run the installer again."
+        STOPPED_STEP="Bolt repository: no temporary folder could be created in /tmp"
+        report_fail repo_setup required_step_failed
+        exit 1
+    fi
+    local temp_rpm="${BOLT_REPO_TMP_DIR}/bolt-repo-${el_version}.rpm"
     print_info "Downloading repository package..."
     curl -f -L -k -o "$temp_rpm" "$rpm_url" || { print_error "Failed to download repo"; STOPPED_STEP="Bolt repository: ${rpm_url} could not be downloaded"; report_fail repo_setup repo_download_failed; exit 1; }
     # A failed install of the downloaded package stops the script as before
     # (with rpm's exit code), reported as a package failure.
     (command -v dnf >/dev/null 2>&1 && dnf install -y "$temp_rpm") || (command -v yum >/dev/null 2>&1 && yum install -y "$temp_rpm") || rpm -ivh "$temp_rpm" \
         || { rc=$?; STOPPED_STEP="Bolt repository: the repository package did not install"; report_fail repo_setup package_install_failed; exit "$rc"; }
-    rm -f "$temp_rpm"
+    rm -rf "$BOLT_REPO_TMP_DIR"
+    BOLT_REPO_TMP_DIR=""
     rank_bolt_repos "$BOLT_REPO_FILE"
     print_success "Repository installed"
 }
